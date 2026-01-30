@@ -30,9 +30,16 @@ localrules:
 
 rule all:
     input:
-        "data/rnaseq_aggregation/multiqc.html",
         f"{REFERENCES}/annotation.mapping.tsv.gz",
-
+        # featurecounts for DEXseq
+        'data/rnaseq_aggregation/featurecounts_exons.txt',
+        'data/rnaseq_aggregation/featurecounts_introns.txt',
+        # kallisto
+        expand("data/rnaseq_samples/{sample}/{sample}.kallisto/abundance.h5",
+               sample=SAMPLES),
+        # bigwig
+        expand("data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.{strand}.bigwig",
+               sample=SAMPLES, strand=['pos', 'neg'])
 
 rule symlinks:
     input:
@@ -59,7 +66,7 @@ rule fasta:
     log:
         f"{REFERENCES}/logs/genome.fa.gz.log",
     resources:
-        mem_mb="4g",
+        mem_mb=4*1024,
         runtime="2h",
     params:
         urls=config["genome"]["url"],
@@ -79,7 +86,7 @@ rule faidx:
     output:
         f"{REFERENCES}/genome.fa.fai",
     resources:
-        mem_mb="4g",
+        mem_mb=4*1024,
         runtime="2h",
     shell:
         "samtools faidx {input}"
@@ -105,34 +112,53 @@ rule annotation:
         )
 
 
-rule rrna_fasta:
+rule prep_flattenedAnnotation:
+    """
+    Prepare GFF3 of flattenedAnnotation, with flattened exons only,
+    or introns only for featurecounts then DEXseq
+    """
+    input:
+        gtf=f"{REFERENCES}/annotation.gtf.gz",
     output:
-        f"{REFERENCES}/rrna.fa.gz",
-    log:
-        f"{REFERENCES}/logs/rrna.fa.log",
+        intron=f"{REFERENCES}/flattenedAnnotation_introns.gff3",
+        exon=f"{REFERENCES}/flattenedAnnotation_exons.gff3",
     resources:
-        mem="4g",
+        mem="12g",
         runtime="2h",
-    params:
-        organism=config.get("organism", None),
-        silva_release="138.1",
-    run:
-        # SILVA database fasta file with all species
-        urls = [
-            f"https://www.arb-silva.de/fileadmin/silva_databases/release_{params.silva_release.replace('.', '_')}/Exports/SILVA_{params.silva_release}_LSURef_NR99_tax_silva.fasta.gz",
-            f"https://www.arb-silva.de/fileadmin/silva_databases/release_{params.silva_release.replace('.', '_')}/Exports/SILVA_{params.silva_release}_SSURef_NR99_tax_silva.fasta.gz",
-        ]
+    log:
+        'logs/prep_flattenedAnnotation.log'
+    script:
+        'prep_flattenedAnnotation.R'
 
-        # Keep only sequences for the configured organism
-        utils.download_and_postprocess(
-            urls=urls,
-            postprocess={
-                "function": "lib.utils.filter_rrna_fastas",
-                "args": params.organism,
-            },
-            outfile=output[0],
-            log=log,
-        )
+
+#rule rrna_fasta:
+#    output:
+#        f"{REFERENCES}/rrna.fa.gz",
+#    log:
+#        f"{REFERENCES}/logs/rrna.fa.log",
+#    resources:
+#        mem="4g",
+#        runtime="2h",
+#    params:
+#        organism=config.get("organism", None),
+#        silva_release="138.1",
+#    run:
+#        # SILVA database fasta file with all species
+#        urls = [
+#            f"https://www.arb-silva.de/fileadmin/silva_databases/release_{params.silva_release.replace('.', '_')}/Exports/SILVA_{params.silva_release}_LSURef_NR99_tax_silva.fasta.gz",
+#            f"https://www.arb-silva.de/fileadmin/silva_databases/release_{params.silva_release.replace('.', '_')}/Exports/SILVA_{params.silva_release}_SSURef_NR99_tax_silva.fasta.gz",
+#        ]
+#
+#        # Keep only sequences for the configured organism
+#        utils.download_and_postprocess(
+#            urls=urls,
+#            postprocess={
+#                "function": "lib.utils.filter_rrna_fastas",
+#                "args": params.organism,
+#            },
+#            outfile=output[0],
+#            log=log,
+#        )
 
 
 rule unzip:
@@ -147,61 +173,24 @@ rule unzip:
         "gunzip -c {input} > {output}"
 
 
-rule rrna_index:
-    input:
-        f"{REFERENCES}/rrna.fa.gz",
-    output:
-        f"{REFERENCES}/bowtie2/rrna.1.bt2",
-        f"{REFERENCES}/bowtie2/rrna.fa.gz",
-    log:
-        f"{REFERENCES}/logs/bowtie2_rrna.log",
-    resources:
-        mem="32g",
-        disk="50g",
-        runtime="8h",
-    threads: 8
-    run:
-        prefix = subpath(output[0], strip_suffix=".1.bt2")
-        shell("bowtie2-build --threads {threads} {input} {prefix} &> {log}")
-        utils.make_relative_symlink(input[0], output[-1])
-
-
-#rule star_index:
+#rule rrna_index:
 #    input:
-#        fasta=f"{REFERENCES}/genome.fa",
-#        gtf=f"{REFERENCES}/annotation.gtf",
+#        f"{REFERENCES}/rrna.fa.gz",
 #    output:
-#        f"{REFERENCES}/star/Genome",
+#        f"{REFERENCES}/bowtie2/rrna.1.bt2",
+#        f"{REFERENCES}/bowtie2/rrna.fa.gz",
 #    log:
-#        f"{REFERENCES}/logs/star.log",
-#    threads: 8
+#        f"{REFERENCES}/logs/bowtie2_rrna.log",
 #    resources:
-#        mem="64g",
+#        mem="32g",
+#        disk="50g",
 #        runtime="8h",
+#    threads: 8
 #    run:
-#        genomedir = os.path.dirname(output[0])
-#        shell("rm -r {genomedir}")
-#        shell("mkdir -p {genomedir}")
-#        shell(
-#            "STAR "
-#            "--runMode genomeGenerate "
-#            "--runThreadN {threads} "
-#            "--genomeDir {genomedir} "
-#            "--genomeFastaFiles {input.fasta} "
-#            # NOTE: GTF is optional but highly recommended by STAR docs
-#            "--sjdbGTFfile {input.gtf} "
-#            # NOTE: STAR docs say that 100 should work well.
-#            "--sjdbOverhang 100 "
-#            # NOTE: for small genomes, may need to scale this down to
-#            # min(14, log2(GenomeLength) / 2 - 1)
-#            # --genomeSAindexNbases 14
-#            "&> {log}"
-#        )
-#        # STAR writes a hard-coded Log.out file to the current working
-#        # directory. So put that on the end of the log file for the rule and
-#        # then clean up.
-#        shell("cat {genomedir}/Log.out >> {log} && rm {genomedir}/Log.out")
-#        shell("ln -s {input.fasta} {genomedir}")
+#        prefix = re.sub(r'.1.bt2$', '', output[0])
+#        shell("bowtie2-build --threads {threads} {input} {prefix} &> {log}")
+#        utils.make_relative_symlink(input[0], output[-1])
+#
 
 
 rule hisat2_index:
@@ -245,77 +234,79 @@ rule transcriptome_fasta:
         "&& gzip -c {output.fa} > {output.gz} "
 
 
-rule salmon_index:
+rule kallisto_index:
+    "Build kallisto index"
     input:
-        f"{REFERENCES}/transcriptome.fa.gz",
+        fasta=f"{REFERENCES}/transcriptome.fa.gz",
     output:
-        f"{REFERENCES}/salmon/versionInfo.json",
+        index=f"{REFERENCES}/transcriptome/kallisto/transcripts.idx"
     log:
         f"{REFERENCES}/logs/salmon.log",
-    params:
-        outdir=f"{REFERENCES}/salmon",
     resources:
         mem="32g",
         runtime="2h",
-    run:
-        outdir = os.path.dirname(output[0])
-        shell("salmon index --transcripts {input} --index {outdir} &> {log}")
-
-
-rule conversion_refflat:
-    input:
-        f"{REFERENCES}/annotation.gtf.gz",
-    output:
-        f"{REFERENCES}/annotation.refflat",
-    log:
-        f"{REFERENCES}/logs/annotation.refflat.log",
-    resources:
-        mem="2g",
-        runtime="2h",
     shell:
-        "gtfToGenePred -ignoreGroupsWithoutExons {input} {output}.tmp "
-        """&& awk '{{print $1"\t"$0}}' {output}.tmp > {output} """
-        "&& rm {output}.tmp "
+        'kallisto index '
+        '--index {output.index} '
+        '{input.fasta} '
+        '&> {log}'
 
 
-rule conversion_bed12:
-    input:
-        f"{REFERENCES}/annotation.gtf.gz",
-    output:
-        f"{REFERENCES}/annotation.bed12",
-    resources:
-        mem="2g",
-        runtime="2h",
-    shell:
-        "gtfToGenePred -ignoreGroupsWithoutExons {input} {output}.tmp "
-        "&& genePredToBed {output}.tmp {output} "
-        "&& rm {output}.tmp"
+
+#rule conversion_refflat:
+#    input:
+#        f"{REFERENCES}/annotation.gtf.gz",
+#    output:
+#        f"{REFERENCES}/annotation.refflat",
+#    log:
+#        f"{REFERENCES}/logs/annotation.refflat.log",
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    shell:
+#        "gtfToGenePred -ignoreGroupsWithoutExons {input} {output}.tmp "
+#        """&& awk '{{print $1"\t"$0}}' {output}.tmp > {output} """
+#        "&& rm {output}.tmp "
 
 
-rule chromsizes:
-    input:
-        f"{REFERENCES}/genome.fa.gz",
-    output:
-        f"{REFERENCES}/genome.chromsizes",
-    log:
-        f"{REFERENCES}/logs/genome.chromsizes.log",
-    params:
-        # java_args='-Xmx2g'  # [enable for test]
-        java_args="-Xmx20g",  # [disable for test]
-    resources:
-        mem="24g",
-        runtime="2h",
-    shell:
-        "export LC_COLLATE=C; "
-        "rm -f {output}.tmp "
-        "&& picard "
-        "{params.java_args} "
-        "CreateSequenceDictionary R={input} O={output}.tmp &> {log} "
-        '&& grep "^@SQ" {output}.tmp '
-        """| awk '{{print $2, $3}}' """
-        '| sed "s/SN://g;s/ LN:/\\t/g" '
-        "| sort -k1,1 > {output} "
-        "&& rm -f {output}.tmp "
+#rule conversion_bed12:
+#    input:
+#        f"{REFERENCES}/annotation.gtf.gz",
+#    output:
+#        f"{REFERENCES}/annotation.bed12",
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    shell:
+#        "gtfToGenePred -ignoreGroupsWithoutExons {input} {output}.tmp "
+#        "&& genePredToBed {output}.tmp {output} "
+#        "&& rm {output}.tmp"
+
+
+#rule chromsizes:
+#    input:
+#        f"{REFERENCES}/genome.fa.gz",
+#    output:
+#        f"{REFERENCES}/genome.chromsizes",
+#    log:
+#        f"{REFERENCES}/logs/genome.chromsizes.log",
+#    params:
+#        # java_args='-Xmx2g'  # [enable for test]
+#        java_args="-Xmx20g",  # [disable for test]
+#    resources:
+#        mem="24g",
+#        runtime="2h",
+#    shell:
+#        "export LC_COLLATE=C; "
+#        "rm -f {output}.tmp "
+#        "&& picard "
+#        "{params.java_args} "
+#        "CreateSequenceDictionary R={input} O={output}.tmp &> {log} "
+#        '&& grep "^@SQ" {output}.tmp '
+#        """| awk '{{print $2, $3}}' """
+#        '| sed "s/SN://g;s/ LN:/\\t/g" '
+#        "| sort -k1,1 > {output} "
+#        "&& rm -f {output}.tmp "
 
 
 rule mappings:
@@ -388,99 +379,39 @@ rule cutadapt:
             )
 
 
-rule fastqc:
-    input:
-        "data/rnaseq_samples/{sample}/{sample}{suffix}",
-    threads: 1
-    output:
-        html="data/rnaseq_samples/{sample}/fastqc/{sample}{suffix}_fastqc.html",
-        zip="data/rnaseq_samples/{sample}/fastqc/{sample}{suffix}_fastqc.zip",
-    resources:
-        mem="8g",
-        runtime="2h",
-    log:
-        "data/rnaseq_samples/{sample}/fastqc/{sample}{suffix}_fastqc.log",
-    run:
-        outdir = os.path.dirname(output.html) or "."
-        outfile = os.path.basename(input[0])
-        for s in [".fastq", ".fq", ".gz", ".bam"]:
-            outfile = outfile.replace(s, "")
-        out_zip = os.path.join(outdir, outfile + "_fastqc.zip")
-        out_html = os.path.join(outdir, outfile + "_fastqc.html")
-
-        shell(
-            "fastqc "
-            "--noextract "
-            "--quiet "
-            "--outdir {outdir} "
-            "{input} "
-            "&> {log} "
-        )
-
-        if not os.path.abspath(out_zip) == os.path.abspath(output.zip):
-            shell("mv {out_zip} {output.zip}")
-        if not os.path.abspath(out_html) == os.path.abspath(output.html):
-            shell("mv {out_html} {output.html}")
-
-
-#rule star:
-#    "Align with STAR (1-pass mode)"
+#rule fastqc:
 #    input:
-#        fastq=rules.cutadapt.output,
-#        index=rules.star_index.output,
-#        annotation=f"{REFERENCES}/annotation.gtf",
+#        "data/rnaseq_samples/{sample}/{sample}{suffix}",
+#    threads: 1
 #    output:
-#        bam=temporary("data/rnaseq_samples/{sample}/{sample}.cutadapt.bam"),
-#        sjout=temporary(
-#            "data/rnaseq_samples/{sample}/{sample}.cutadapt.star.SJ.out.tab"
-#        ),
-#    log:
-#        "data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.log",
-#    threads: 16
+#        html="data/rnaseq_samples/{sample}/fastqc/{sample}{suffix}_fastqc.html",
+#        zip="data/rnaseq_samples/{sample}/fastqc/{sample}{suffix}_fastqc.zip",
 #    resources:
-#        mem="64g",
-#        runtime="8h",
-#        disk="80g",
+#        mem="8g",
+#        runtime="2h",
+#    log:
+#        "data/rnaseq_samples/{sample}/fastqc/{sample}{suffix}_fastqc.log",
 #    run:
-#        genomedir = os.path.dirname(input.index[0])
-#        outdir = os.path.dirname(output[0])
-#        prefix = output.bam.replace(".bam", ".star.")
-#        if os.getenv("TMPDIR"):
-#            tmpdir_arg = "--outTmpDir $TMPDIR/star "
-#        else:
-#            tmpdir_arg = ""
+#        outdir = os.path.dirname(output.html) or "."
+#        outfile = os.path.basename(input[0])
+#        for s in [".fastq", ".fq", ".gz", ".bam"]:
+#            outfile = outfile.replace(s, "")
+#        out_zip = os.path.join(outdir, outfile + "_fastqc.zip")
+#        out_html = os.path.join(outdir, outfile + "_fastqc.html")
+#
 #        shell(
-#            "STAR "
-#            "--runThreadN {threads} "
-#            "--genomeDir {genomedir} "
-#            "--readFilesIn {input.fastq} "
-#            "--readFilesCommand zcat "
-#            "--outFileNamePrefix {prefix} "
-#            "{tmpdir_arg} "
-#            "--outSAMtype BAM SortedByCoordinate "
-#            "--outStd BAM_SortedByCoordinate > {output.bam} "
-#            # NOTE: The STAR docs indicate that the following parameters are
-#            # standard options for ENCODE long-RNA-seq pipeline.  Comments are from
-#            # the STAR docs.
-#            "--outFilterType BySJout "  # reduces number of spurious junctions
-#            "--outFilterMultimapNmax 20 "  # if more than this many multimappers, consider unmapped
-#            "--alignSJoverhangMin 8 "  # min overhang for unannotated junctions
-#            "--alignSJDBoverhangMin 1 "  # min overhang for annotated junctions
-#            "--outFilterMismatchNmax 999 "  # max mismatches per pair
-#            "--outFilterMismatchNoverReadLmax 0.04 "  # max mismatches per pair relative to read length
-#            "--alignIntronMin 20 "  # min intron length
-#            "--alignIntronMax 1000000 "  # max intron length
-#            "--alignMatesGapMax 1000000 "  # max distance between mates
-#            "--outSAMunmapped None "  # do not report aligned reads in output
-#            "2> {log} "
+#            "fastqc "
+#            "--noextract "
+#            "--quiet "
+#            "--outdir {outdir} "
+#            "{input} "
+#            "&> {log} "
 #        )
 #
-#        # move various hard-coded log files to log directory
-#        logfiles = expand(
-#            prefix + "{ext}",
-#            ext=["Log.progress.out", "Log.out", "Log.final.out", "Log.std.out"],
-#        )
-#        shell("mkdir -p {outdir}/star_logs && mv {logfiles} {outdir}/star_logs")
+#        if not os.path.abspath(out_zip) == os.path.abspath(output.zip):
+#            shell("mv {out_zip} {output.zip}")
+#        if not os.path.abspath(out_html) == os.path.abspath(output.html):
+#            shell("mv {out_html} {output.html}")
 
 
 rule hisat2:
@@ -500,10 +431,10 @@ rule hisat2:
         runtime="8h",
         disk="80g",
     run:
-        prefix = re.sub(r'.\d+.ht2$', '', input.index)
+        prefix = re.sub(r'.\d+.ht2$', '', input.index[0])
         sam = output.bam.replace('.bam', '.sam')
 
-        if c.is_paired:
+        if is_paired:
             assert len(input.fastq) == 2
             fastqs = '-1 {0} -2 {1} '.format(*input.fastq)
         else:
@@ -527,61 +458,61 @@ rule hisat2:
         )
 
 
-rule rRNA:
-    input:
-        fastq="data/rnaseq_samples/{sample}/{sample}_R1.cutadapt.fastq.gz",
-        index=f"{REFERENCES}/bowtie2/rrna.1.bt2",
-    output:
-        bam="data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam",
-    log:
-        "data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam.log",
-    threads: 6
-    resources:
-        mem="2g",
-        runtime="2h",
-    run:
-        prefix = subpath(input.index, strip_suffix=".1.bt2")
-        shell(
-            "bowtie2 "
-            f"-x {prefix} "
-            "-U {input.fastq} "
-            "--threads {threads} "
-            "--no-unal "
-            "-k 1 "
-            "-S {output.bam}.sam "
-            "> {log} 2>&1 "
-        )
-        shell(
-            "samtools view -Sb {output.bam}.sam "
-            "| samtools sort -O BAM - -o {output.bam}"
-        )
-        shell("rm {output.bam}.sam")
+#rule rRNA:
+#    input:
+#        fastq="data/rnaseq_samples/{sample}/{sample}_R1.cutadapt.fastq.gz",
+#        index=f"{REFERENCES}/bowtie2/rrna.1.bt2",
+#    output:
+#        bam="data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam",
+#    log:
+#        "data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam.log",
+#    threads: 6
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    run:
+#        prefix = re.sub(r'.1.bt2$', '', input.index)
+#        shell(
+#            "bowtie2 "
+#            f"-x {prefix} "
+#            "-U {input.fastq} "
+#            "--threads {threads} "
+#            "--no-unal "
+#            "-k 1 "
+#            "-S {output.bam}.sam "
+#            "> {log} 2>&1 "
+#        )
+#        shell(
+#            "samtools view -Sb {output.bam}.sam "
+#            "| samtools sort -O BAM - -o {output.bam}"
+#        )
+#        shell("rm {output.bam}.sam")
 
 
-rule fastq_count:
-    input:
-        fastq="{sample_dir}/{sample}/{sample}{suffix}.fastq.gz",
-    output:
-        "{sample_dir}/{sample}/{sample}{suffix}.fastq.gz.libsize",
-    threads: 1
-    resources:
-        mem="1g",
-        runtime="2h",
-    shell:
-        "zcat {input} | echo $((`wc -l`/4)) > {output}"
-
-
-rule bam_count:
-    input:
-        bam="{sample_dir}/{sample}/{suffix}.bam",
-    output:
-        "{sample_dir}/{sample}/{suffix}.bam.libsize",
-    threads: 1
-    resources:
-        mem="2g",
-        runtime="2h",
-    shell:
-        "samtools view -c {input} > {output}"
+#rule fastq_count:
+#    input:
+#        fastq="{sample_dir}/{sample}/{sample}{suffix}.fastq.gz",
+#    output:
+#        "{sample_dir}/{sample}/{sample}{suffix}.fastq.gz.libsize",
+#    threads: 1
+#    resources:
+#        mem="1g",
+#        runtime="2h",
+#    shell:
+#        "zcat {input} | echo $((`wc -l`/4)) > {output}"
+#
+#
+#rule bam_count:
+#    input:
+#        bam="{sample_dir}/{sample}/{suffix}.bam",
+#    output:
+#        "{sample_dir}/{sample}/{suffix}.bam.libsize",
+#    threads: 1
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    shell:
+#        "samtools view -c {input} > {output}"
 
 
 rule bam_index:
@@ -639,9 +570,53 @@ rule namesorted_bam:
         "samtools sort -n -o {output} {input}"
 
 
-rule featurecounts:
+#rule featurecounts:
+#    input:
+#        annotation=f"{REFERENCES}/annotation.gtf.gz",
+#        bam=expand(
+#            (
+#                rules.namesorted_bam.output
+#                if is_paired
+#                else rules.markduplicates.output.bam
+#            ),
+#            sample=SAMPLES,
+#        ),
+#    output:
+#        "data/rnaseq_aggregation/featurecounts.txt",
+#    log:
+#        "data/rnaseq_aggregation/featurecounts.txt.log",
+#    threads: 8
+#    resources:
+#        mem="16g",
+#        runtime="2h",
+#    params:
+#        strand_arg={
+#            "unstranded": "-s0 ",
+#            "fr-firststrand": "-s2 ",
+#            "fr-secondstrand": "-s1 ",
+#        }[config["stranded"]],
+#    run:
+#        p_arg = "-p --countReadPairs " if is_paired else ""
+#        shell(
+#            "featureCounts "
+#            "{params.strand_arg} "
+#            "{p_arg} "
+#            "-T {threads} "
+#            "-a {input.annotation} "
+#            "-o {output} "
+#            "{input.bam} "
+#            "&> {log}"
+#        )
+
+
+
+rule featurecounts_exons:
+    """
+    Count reads in annotations with featureCounts from the subread package,
+    but on exons. This will be used for differential exon usage analysis
+    """
     input:
-        annotation=f"{REFERENCES}/annotation.gtf.gz",
+        annotation=f"{REFERENCES}/flattenedAnnotation_exons.gff3",
         bam=expand(
             (
                 rules.namesorted_bam.output
@@ -651,216 +626,321 @@ rule featurecounts:
             sample=SAMPLES,
         ),
     output:
-        "data/rnaseq_aggregation/featurecounts.txt",
+        counts='data/rnaseq_aggregation/featurecounts_exons.txt'
     log:
-        "data/rnaseq_aggregation/featurecounts.txt.log",
+        'data/rnaseq_aggregation/featurecounts_exons.txt.log'
     threads: 8
     resources:
         mem="16g",
-        runtime="2h",
-    params:
+        runtime="2h"
+    run:
+        # NOTE: By default, we use -p for paired-end
+        p_arg = ''
+        if is_paired:
+            p_arg = '-p --countReadPairs '
+
         strand_arg={
             "unstranded": "-s0 ",
             "fr-firststrand": "-s2 ",
             "fr-secondstrand": "-s1 ",
         }[config["stranded"]],
-    run:
-        p_arg = "-p --countReadPairs " if is_paired else ""
+
         shell(
-            "featureCounts "
-            "{params.strand_arg} "
-            "{p_arg} "
-            "-T {threads} "
-            "-a {input.annotation} "
-            "-o {output} "
-            "{input.bam} "
-            "&> {log}"
+            'featureCounts '
+            '{strand_arg} '
+            '{p_arg} '
+            '-O ' # count reads overlapping 2+ regions
+            '-f -t sequence_feature ' #count reads at level of feature = exons
+            '-T {threads} '
+            '-a {input.annotation} '
+            '-o {output.counts} '
+            '{input.bam} '
+            '&> {log}'
         )
 
 
-rule rrna_libsizes_table:
+rule featurecounts_introns:
+    """
+    Count reads in annotations with featureCounts from the subread package,
+    but on introns. This will be used for differential intron usage analysis
+    """
     input:
-        rrna=expand(
-            "data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam.libsize",
-            sample=SAMPLES,
-        ),
-        fastq=expand(
-            "data/rnaseq_samples/{sample}/{sample}_R1.cutadapt.fastq.gz.libsize",
+        annotation=f"{REFERENCES}/flattenedAnnotation_introns.gff3",
+        bam=expand(
+            (
+                rules.namesorted_bam.output
+                if is_paired
+                else rules.markduplicates.output.bam
+            ),
             sample=SAMPLES,
         ),
     output:
-        tsv="data/rnaseq_aggregation/rrna_percentages_table.tsv",
-        json="data/rnaseq_aggregation/rrna_percentages_table_mqc.yaml",
-    threads: 1
-    params:
-        rrna_pattern=lambda wc: "data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam.libsize",
-        fastq_pattern=lambda wc: "data/rnaseq_samples/{sample}/{sample}_R1.cutadapt.fastq.gz.libsize",
-    resources:
-        mem="2g",
-        runtime="2h",
-    script:
-        "../../scripts/rrna_libsizes_table.py"
-
-
-rule collectrnaseqmetrics:
-    input:
-        bam=rules.markduplicates.output.bam,
-        refflat=rules.conversion_refflat.output,
-    output:
-        metrics="data/rnaseq_samples/{sample}/{sample}.collectrnaseqmetrics.metrics",
+        counts='data/rnaseq_aggregation/featurecounts_introns.txt'
     log:
-        "data/rnaseq_samples/{sample}/{sample}.collectrnaseqmetrics.metrics.log",
-    threads: 1
+        'data/rnaseq_aggregation/featurecounts_introns.txt.log'
+    threads: 8
     resources:
-        mem="32g",
-        runtime="2h",
-    params:
-        # java_args='-Xmx2g', # [enable for test]
-        java_args="-Xmx20g",  # [disable for test]
+        mem="16g",
+        runtime="2h"
+    run:
+        # NOTE: By default, we use -p for paired-end
+        p_arg = ''
+        if is_paired:
+            p_arg = '-p --countReadPairs '
+
         strand_arg={
-            "unstranded": "STRAND=NONE ",
-            "fr-firststrand": "STRAND=SECOND_READ_TRANSCRIPTION_STRAND ",
-            "fr-secondstrand": "STRAND=FIRST_READ_TRANSCRIPTION_STRAND ",
+            "unstranded": "-s0 ",
+            "fr-firststrand": "-s2 ",
+            "fr-secondstrand": "-s1 ",
         }[config["stranded"]],
-    run:
+
         shell(
-            "picard "
-            "{params.java_args} "
-            "CollectRnaSeqMetrics "
-            "{params.strand_arg} "
-            "VALIDATION_STRINGENCY=LENIENT "
-            "REF_FLAT={input.refflat} "
-            "INPUT={input.bam} "
-            "OUTPUT={output.metrics} "
-            "&> {log}"
+            'featureCounts '
+            '{strand_arg} '
+            '{p_arg} '
+            '-O ' # count reads overlapping 2+ regions
+            '-f -t sequence_feature ' #count reads at level of feature = exons
+            '-T {threads} '
+            '-a {input.annotation} '
+            '-o {output.counts} '
+            '{input.bam} '
+            '&> {log}'
         )
 
 
-rule preseq:
-    input:
-        bam="data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam",
-    output:
-        "data/rnaseq_samples/{sample}/{sample}_preseq_c_curve.txt",
-    log:
-        "data/rnaseq_samples/{sample}/{sample}_preseq_c_curve.txt.log",
-    threads: 1
-    resources:
-        mem="1g",
-        runtime="2h",
-    shell:
-        "preseq "
-        "c_curve "
-        "-B {input} "
-        "-o {output} "
-        "&> {log}"
+#rule rrna_libsizes_table:
+#    input:
+#        rrna=expand(
+#            "data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam.libsize",
+#            sample=SAMPLES,
+#        ),
+#        fastq=expand(
+#            "data/rnaseq_samples/{sample}/{sample}_R1.cutadapt.fastq.gz.libsize",
+#            sample=SAMPLES,
+#        ),
+#    output:
+#        tsv="data/rnaseq_aggregation/rrna_percentages_table.tsv",
+#        json="data/rnaseq_aggregation/rrna_percentages_table_mqc.yaml",
+#    threads: 1
+#    params:
+#        rrna_pattern=lambda wc: "data/rnaseq_samples/{sample}/rRNA/{sample}.cutadapt.rrna.bam.libsize",
+#        fastq_pattern=lambda wc: "data/rnaseq_samples/{sample}/{sample}_R1.cutadapt.fastq.gz.libsize",
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    script:
+#        "../../scripts/rrna_libsizes_table.py"
 
 
-rule salmon:
+#rule collectrnaseqmetrics:
+#    input:
+#        bam=rules.markduplicates.output.bam,
+#        refflat=rules.conversion_refflat.output,
+#    output:
+#        metrics="data/rnaseq_samples/{sample}/{sample}.collectrnaseqmetrics.metrics",
+#    log:
+#        "data/rnaseq_samples/{sample}/{sample}.collectrnaseqmetrics.metrics.log",
+#    threads: 1
+#    resources:
+#        mem="32g",
+#        runtime="2h",
+#    params:
+#        # java_args='-Xmx2g', # [enable for test]
+#        java_args="-Xmx20g",  # [disable for test]
+#        strand_arg={
+#            "unstranded": "STRAND=NONE ",
+#            "fr-firststrand": "STRAND=SECOND_READ_TRANSCRIPTION_STRAND ",
+#            "fr-secondstrand": "STRAND=FIRST_READ_TRANSCRIPTION_STRAND ",
+#        }[config["stranded"]],
+#    run:
+#        shell(
+#            "picard "
+#            "{params.java_args} "
+#            "CollectRnaSeqMetrics "
+#            "{params.strand_arg} "
+#            "VALIDATION_STRINGENCY=LENIENT "
+#            "REF_FLAT={input.refflat} "
+#            "INPUT={input.bam} "
+#            "OUTPUT={output.metrics} "
+#            "&> {log}"
+#        )
+
+
+#rule preseq:
+#    input:
+#        bam="data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam",
+#    output:
+#        "data/rnaseq_samples/{sample}/{sample}_preseq_c_curve.txt",
+#    log:
+#        "data/rnaseq_samples/{sample}/{sample}_preseq_c_curve.txt.log",
+#    threads: 1
+#    resources:
+#        mem="1g",
+#        runtime="2h",
+#    shell:
+#        "preseq "
+#        "c_curve "
+#        "-B {input} "
+#        "-o {output} "
+#        "&> {log}"
+#
+#
+#rule salmon:
+#    input:
+#        fastq=rules.cutadapt.output,
+#        index=f"{REFERENCES}/salmon/versionInfo.json",
+#    output:
+#        "data/rnaseq_samples/{sample}/{sample}.salmon/quant.sf",
+#    log:
+#        "data/rnaseq_samples/{sample}/{sample}.salmon/quant.sf.log",
+#    threads: 6
+#    resources:
+#        mem="32g",
+#        runtime="2h",
+#    run:
+#        outdir = os.path.dirname(output[0])
+#        index_dir = os.path.dirname(input.index)
+#        if is_paired:
+#            fastq_arg = f"-1 {input.fastq[0]} -2 {input.fastq[1]} "
+#        else:
+#            fastq_arg = f"-r {input.fastq} "
+#        shell(
+#            "salmon quant "
+#            "--index {index_dir} "
+#            "--output {outdir} "
+#            "--threads {threads} "
+#            "--libType=A "
+#            "--gcBias "
+#            "--seqBias "
+#            "--validateMappings "
+#            "{fastq_arg} "
+#            "&> {log}"
+#        )
+
+
+rule kallisto:
+    """
+    Quantify reads coming from transcripts with Kallisto
+    """
     input:
         fastq=rules.cutadapt.output,
-        index=f"{REFERENCES}/salmon/versionInfo.json",
+        index=f"{REFERENCES}/transcriptome/kallisto/transcripts.idx",
     output:
-        "data/rnaseq_samples/{sample}/{sample}.salmon/quant.sf",
+        "data/rnaseq_samples/{sample}/{sample}.kallisto/abundance.h5",
+    params:
+        index_dir=f"{REFERENCES}/transcriptome/kallisto",
+        outdir="data/rnaseq_samples/{sample}/{sample}.kallisto"
     log:
-        "data/rnaseq_samples/{sample}/{sample}.salmon/quant.sf.log",
+        "data/rnaseq_samples/{sample}/{sample}.kallisto/abundance.log",
     threads: 6
     resources:
         mem="32g",
         runtime="2h",
     run:
-        outdir = os.path.dirname(output[0])
-        index_dir = os.path.dirname(input.index)
         if is_paired:
-            fastq_arg = f"-1 {input.fastq[0]} -2 {input.fastq[1]} "
+            se_args = ''
+            assert len(input.fastq) == 2
         else:
-            fastq_arg = f"-r {input.fastq} "
+            # For single-end, add the experimentally-determined fragment length
+            # and standard deviation here
+            se_args = '--single --fragment-length 300 --sd 20 '
+            assert len(input.fastq) == 1
+
+        strand_arg={
+            "unstranded": "",
+            "fr-firststrand": "--rf-stranded ",
+            "fr-secondstrand": "--fr-stranded ",
+        }[config["stranded"]],
+
         shell(
-            "salmon quant "
-            "--index {index_dir} "
-            "--output {outdir} "
-            "--threads {threads} "
-            "--libType=A "
-            "--gcBias "
-            "--seqBias "
-            "--validateMappings "
-            "{fastq_arg} "
-            "&> {log}"
+            'kallisto quant '
+            '--index {input.index} '
+            '--output-dir {params.outdir} '
+            '--threads {threads} '
+            '--bootstrap-samples 100 '
+            '--bias '
+            '--threads {threads} '
+            '{se_args} '
+            '{strand_arg} '
+            '{input.fastq} '
+            '&> {log}'
         )
 
 
-rule rseqc_infer_experiment:
-    input:
-        bam=rules.markduplicates.output,
-        bed12=rules.conversion_bed12.output,
-    output:
-        "data/rnaseq_samples/{sample}/rseqc/{sample}_infer_experiment.txt",
-    log:
-        "data/rnaseq_samples/{sample}/rseqc/{sample}_infer_experiment.txt.log",
-    resources:
-        mem="2g",
-        runtime="2h",
-    shell:
-        "infer_experiment.py -r {input.bed12} -i {input.bam} > {output} &> {log}"
+
+#rule rseqc_infer_experiment:
+#    input:
+#        bam=rules.markduplicates.output,
+#        bed12=rules.conversion_bed12.output,
+#    output:
+#        "data/rnaseq_samples/{sample}/rseqc/{sample}_infer_experiment.txt",
+#    log:
+#        "data/rnaseq_samples/{sample}/rseqc/{sample}_infer_experiment.txt.log",
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    shell:
+#        "infer_experiment.py -r {input.bed12} -i {input.bam} > {output} &> {log}"
+#
+#
+#rule rseqc_read_distribution:
+#    input:
+#        bam=rules.markduplicates.output,
+#        bed12=rules.conversion_bed12.output,
+#    output:
+#        "data/rnaseq_samples/{sample}/rseqc/{sample}_read_distribution.txt",
+#    log:
+#        "data/rnaseq_samples/{sample}/rseqc/{sample}_read_distribution.txt.log",
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#    shell:
+#        "read_distribution.py -i {input.bam} -r {input.bed12} > {output} &> {log}"
+#
+#
+#rule samtools_idxstats:
+#    input:
+#        bam=rules.markduplicates.output.bam,
+#        bai=rules.markduplicates.output.bam + ".bai",
+#    output:
+#        "data/rnaseq_samples/{sample}/idxstat_{sample}.txt",
+#    log:
+#        "data/rnaseq_samples/{sample}/idxstat_{sample}.txt.log",
+#    resources:
+#        mem="16g",
+#        runtime="2h",
+#    shell:
+#        "samtools idxstats {input.bam} 2> {log} 1> {output}"
 
 
-rule rseqc_read_distribution:
-    input:
-        bam=rules.markduplicates.output,
-        bed12=rules.conversion_bed12.output,
-    output:
-        "data/rnaseq_samples/{sample}/rseqc/{sample}_read_distribution.txt",
-    log:
-        "data/rnaseq_samples/{sample}/rseqc/{sample}_read_distribution.txt.log",
-    resources:
-        mem="2g",
-        runtime="2h",
-    shell:
-        "read_distribution.py -i {input.bam} -r {input.bed12} > {output} &> {log}"
-
-
-rule samtools_idxstats:
-    input:
-        bam=rules.markduplicates.output.bam,
-        bai=rules.markduplicates.output.bam + ".bai",
-    output:
-        "data/rnaseq_samples/{sample}/idxstat_{sample}.txt",
-    log:
-        "data/rnaseq_samples/{sample}/idxstat_{sample}.txt.log",
-    resources:
-        mem="16g",
-        runtime="2h",
-    shell:
-        "samtools idxstats {input.bam} 2> {log} 1> {output}"
-
-
-rule samtools_flagstat:
-    input:
-        bam=rules.markduplicates.output.bam,
-        bai=rules.markduplicates.output.bam + ".bai",
-    output:
-        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.flagstat",
-    log:
-        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.flagstat.log",
-    resources:
-        mem="8g",
-        runtime="2h",
-    shell:
-        "samtools flagstat {input.bam} > {output}"
-
-
-rule samtools_stats:
-    input:
-        bam=rules.markduplicates.output.bam,
-        bai=rules.markduplicates.output.bam + ".bai",
-    output:
-        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.stats",
-    log:
-        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.stats.log",
-    resources:
-        mem="8g",
-        runtime="2h",
-    shell:
-        "samtools stats {input.bam} > {output}"
+#rule samtools_flagstat:
+#    input:
+#        bam=rules.markduplicates.output.bam,
+#        bai=rules.markduplicates.output.bam + ".bai",
+#    output:
+#        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.flagstat",
+#    log:
+#        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.flagstat.log",
+#    resources:
+#        mem="8g",
+#        runtime="2h",
+#    shell:
+#        "samtools flagstat {input.bam} > {output}"
+#
+#
+#rule samtools_stats:
+#    input:
+#        bam=rules.markduplicates.output.bam,
+#        bai=rules.markduplicates.output.bam + ".bai",
+#    output:
+#        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.stats",
+#    log:
+#        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.stats.log",
+#    resources:
+#        mem="8g",
+#        runtime="2h",
+#    shell:
+#        "samtools stats {input.bam} > {output}"
 
 
 rule bigwig_neg:
@@ -927,62 +1007,62 @@ rule bigwig_pos:
         )
 
 
-rule multiqc:
-    input:
-        files=(
-            expand(
-                rules.fastqc.output.zip,
-                sample=SAMPLES,
-                suffix=utils.flatten(
-                    [
-                        expand(i, n=n)
-                        for i in [
-                            "_R{n}.fastq.gz",
-                            "_R{n}.cutadapt.fastq.gz",
-                            ".cutadapt.bam",
-                        ]
-                    ]
-                ),
-            ),
-            expand(rules.markduplicates.output, sample=SAMPLES),
-            expand(rules.salmon.output, sample=SAMPLES),
-            expand(rules.preseq.output, sample=SAMPLES),
-            expand(rules.collectrnaseqmetrics.output, sample=SAMPLES),
-            expand(rules.samtools_stats.output, sample=SAMPLES),
-            expand(rules.samtools_flagstat.output, sample=SAMPLES),
-            expand(rules.samtools_idxstats.output, sample=SAMPLES),
-            expand(rules.rseqc_infer_experiment.output, sample=SAMPLES),
-            expand(rules.rseqc_read_distribution.output, sample=SAMPLES),
-            expand(rules.bigwig_pos.output, sample=SAMPLES),
-            expand(rules.bigwig_neg.output, sample=SAMPLES),
-            rules.rrna_libsizes_table.output,
-            rules.featurecounts.output,
-        ),
-        config="config/multiqc_config.yaml",
-    output:
-        "data/rnaseq_aggregation/multiqc.html",
-    log:
-        "data/rnaseq_aggregation/multiqc.log",
-    threads: 1
-    resources:
-        mem="2g",
-        runtime="2h",
-        disk="10g",
-    run:
-        analysis_directory = set([os.path.dirname(i) for i in input])
-        outdir = os.path.dirname(output[0])
-        basename = os.path.basename(output[0])
-        shell(
-            "LC_ALL=en_US.utf8 LC_LANG=en_US.utf8 "
-            "multiqc "
-            "--quiet "
-            "--outdir {outdir} "
-            "--force "
-            "--filename {basename} "
-            "--config {input.config} "
-            "{analysis_directory} "
-            "&> {log} "
-        )
+#rule multiqc:
+#    input:
+#        files=(
+#            expand(
+#                rules.fastqc.output.zip,
+#                sample=SAMPLES,
+#                suffix=utils.flatten(
+#                    [
+#                        expand(i, n=n)
+#                        for i in [
+#                            "_R{n}.fastq.gz",
+#                            "_R{n}.cutadapt.fastq.gz",
+#                            ".cutadapt.bam",
+#                        ]
+#                    ]
+#                ),
+#            ),
+#            expand(rules.markduplicates.output, sample=SAMPLES),
+#            expand(rules.kallisto.output, sample=SAMPLES),
+#            expand(rules.preseq.output, sample=SAMPLES),
+#            expand(rules.collectrnaseqmetrics.output, sample=SAMPLES),
+#            expand(rules.samtools_stats.output, sample=SAMPLES),
+#            expand(rules.samtools_flagstat.output, sample=SAMPLES),
+#            expand(rules.samtools_idxstats.output, sample=SAMPLES),
+#            expand(rules.rseqc_infer_experiment.output, sample=SAMPLES),
+#            expand(rules.rseqc_read_distribution.output, sample=SAMPLES),
+#            expand(rules.bigwig_pos.output, sample=SAMPLES),
+#            expand(rules.bigwig_neg.output, sample=SAMPLES),
+##            rules.rrna_libsizes_table.output,
+##            rules.featurecounts.output,
+#        ),
+#        config="config/multiqc_config.yaml",
+#    output:
+#        "data/rnaseq_aggregation/multiqc.html",
+#    log:
+#        "data/rnaseq_aggregation/multiqc.log",
+#    threads: 1
+#    resources:
+#        mem="2g",
+#        runtime="2h",
+#        disk="10g",
+#    run:
+#        analysis_directory = set([os.path.dirname(i) for i in input])
+#        outdir = os.path.dirname(output[0])
+#        basename = os.path.basename(output[0])
+#        shell(
+#            "LC_ALL=en_US.utf8 LC_LANG=en_US.utf8 "
+#            "multiqc "
+#            "--quiet "
+#            "--outdir {outdir} "
+#            "--force "
+#            "--filename {basename} "
+#            "--config {input.config} "
+#            "{analysis_directory} "
+#            "&> {log} "
+#        )
 
 
 if utils.detect_sra(sampletable):
