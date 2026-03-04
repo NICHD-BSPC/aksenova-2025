@@ -18,6 +18,7 @@ output:
 knitr::opts_chunk$set(
     warning=FALSE,
     message=FALSE,
+    cache.lazy = FALSE,
     cache.extra_file_dep_1=file.info('config/sampletable.tsv')$mtime
 )
 ```
@@ -56,7 +57,6 @@ library(GenomicFeatures)
 library(ggplot2)
 library(gridExtra)
 library(plotly)
-#library(ReactomePA)
 library(readr)
 library(reshape)
 library(tibble)
@@ -204,7 +204,7 @@ we first identify the genes that are differentially expressed in WT after auxin 
 Those auxin genes will be filtered out from the degron DE genes to refine the list of potential targets.
 
 
-```{r coldata_setup}
+```{r coldata_setup, cache=TRUE}
 NUP <- NUPS[[1]]
 
 # We want to process in paralel the 4 batches of WT (2x 2021 samples, 2024 samples with same conditions and
@@ -260,7 +260,7 @@ for (nm in names(colData)) {
 ## Gene Differential expression auxin vs. untreated {.tabset}
 
 
-```{r txigene, eval=TRUE}
+```{r txigene, eval=TRUE, cache=TRUE, dependson='txmeta'}
 # aggregate the transcripts into genes
 tx2gene <- tibble(TXNAME = tx.meta[['tx_name']], GENEID = tx.meta[['gene_id']])
 txigene <- list()
@@ -269,7 +269,7 @@ for (nm in names(colData)) {
 }
 ```
 
-```{r ddsgene, cache=TRUE, eval=TRUE}
+```{r ddsgene, cache=TRUE, eval=TRUE, dependson='coldata_setup'}
 dds.gene <- list()
 vsd.gene <- list()
 for (nm in names(colData)) {
@@ -291,7 +291,7 @@ for (nm in names(colData)) {
 parallel <- FALSE
 ```
 
-```{r dds_list, cache=TRUE, dependson=c('ddstxi', 'ddsgene')}
+```{r dds_list, cache=TRUE, dependson=c('txigene', 'ddsgene')}
 # Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#dds_list
 
 # We already calculated the dds above, with design=~group, so can use them again
@@ -335,7 +335,7 @@ res.list.gene[['DLDPh_2024_gene']] <- list(
 )
 ```
 
-```{r attach, cache=TRUE, dependson='results'}
+```{r attach, cache=TRUE, dependson='results_gene'}
 # Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#attach
 keytype <- 'ENSEMBL'
 columns <- c('SYMBOL', 'UNIPROT', 'ALIAS')
@@ -386,81 +386,10 @@ knitr::kable(summarize_res_list(res.list.gene))
 ```
 
 
-```{r selections_gene, cache=TRUE, dependson='attach'}
-# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#selections
-
-# Get the list of DE genes for each contrast, in order to compare contrast-to-contrast
-sel.list <- list()
-for (name in names(res.list.gene)){
-  res <- res.list.gene[[name]][['res']]
-
-  sel.list[[name]] <- list(
-    changed=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='changed'),],
-    up=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='up'),],
-    dn=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='dn'),]
-    )
-}
-
-# Keep track of our sel.list entries, here just using the last one
-sel.names <- names(sel.list[[name]])
-```
-
-```{r upsetplots_gene, results='asis', cache=TRUE, dependson='selections_gene'}
-# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#upsetplots
-
-plot.upset <- function(sel.list.key, label) {
-    mdcat("## UpSet plot: ", label)
-    ll <- lapply(sel.list, function (x) rownames(x[[sel.list.key]]))
-    ll <- ll[lapply(ll, length) > 0]
-    if (length(ll) > 1) {
-        print(upset(fromList(ll), order.by='freq', nsets=length(ll)))
-        outfile <- file.path(NUP, 'upset_plots', paste0(label, '_genes.tsv'))
-        lldf <- rownames.first.col(fromList.with.names(ll))
-
-        # add tx_len and intron nb, they don;t change between contrast, can use any
-        df1 <- as.data.frame(res.list.gene[[1]][['res']])[c('gene', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')]
-        names(df1) <- c('names', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')
-        lldf <- merge(as.data.frame(lldf), df1, by = c("names"), all.x = TRUE, all.y = FALSE)
-
-        write.table(lldf, file=outfile, sep='\t', row.names=FALSE)
-        mdcat('- [', outfile, ']', '(', outfile, ')')
-        pdf.file <- file.path(NUP, 'upset_plots', paste0(label, '_genes.pdf'))
-        dev.copy(pdf, file=pdf.file)
-        dev.off()
-        mdcat('- [', pdf.file, ']', '(', pdf.file, ')')
-
-    } else {
-        mdcat('not enough contrasts with upregulated genes')
-    }
-}
-
-if (length(res.list.gene) > 1){
-
-    dir.create(paste0(NUP, '/upset_plots'), showWarnings=FALSE)
-
-    mdcat("# Gene UpSet plots {.tabset}")
-    mdcat("Here we gather together all the interesting gene sets into an ",
-          "[UpSet plot](http://caleydo.org/tools/upset/). These plots show ",
-          "the combinatorial overlaps of genes found to be up or down ",
-          "across the different contrasts performed. It's much like a ",
-          "Venn diagram, but easier to interpret and can scale to many comparisons. ",
-          "A TSV file is linked under each plot. This file has rows for each ",
-          "gene and columns for each contrast. A `1` indicates that gene was found to be ",
-          "up/down/changed in that contrast. "
-    )
-
-    for (name in names(sel.list[[1]])){
-        print(plot.upset(name, name))
-    }
-}
-```
-
-
-
 # Performing Differential expression in degrons auxin vs. untreated
 
 
-```{r coldata_setup_KD}
+```{r coldata_setup_KD, cache=TRUE}
 # We want to process in paralel the 4 batches of WT (2x 2021 samples, 2024 samples with same conditions and
 # DMSO 2024 samples
 
@@ -505,7 +434,7 @@ for (nm in names(colData)) {
 }
 ```
 
-```{r kallisto_KD, eval=TRUE}
+```{r kallisto_KD, eval=TRUE, cache=TRUE, dependson='coldata_setup_KD'}
 # Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#salmon
 txi <- lapply(colData, function(x) {
               tximport(x[, 'kallisto.path'],
@@ -514,7 +443,7 @@ txi <- lapply(colData, function(x) {
 ```
 
 
-```{r txigene_KD, eval=TRUE}
+```{r txigene_KD, eval=TRUE, cache=TRUE, dependson=c('txmeta', 'coldata_setup_KD')}
 # aggregate the transcripts into genes, need to separate the batches as in chunk kallisto
 tx2gene <- tibble(TXNAME = tx.meta[['tx_name']], GENEID = tx.meta[['gene_id']])
 txigene <- list()
@@ -523,7 +452,7 @@ for (nm in names(colData)) {
 }
 ```
 
-```{r ddsgene_KD, cache=TRUE, eval=TRUE}
+```{r ddsgene_KD, cache=TRUE, eval=TRUE, dependson=c('txigene_KD', 'coldata_setup_KD')}
 dds.gene <- list()
 vsd.gene <- list()
 for (nm in names(colData)) {
@@ -541,7 +470,7 @@ for (nm in names(colData)) {
 
 
 
-```{r dds_list_KD, cache=TRUE, dependson=c('ddstxi', 'ddsgene')}
+```{r dds_list_KD, cache=TRUE, dependson=c('txigene_KD', 'ddsgene_KD')}
 # Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#dds_list
 
 # We already calculated the dds above, with design=~group, so can use them again
@@ -557,7 +486,7 @@ if (strip.dotted.version){
   }
 ```
 
-```{r rm_auxin, dependson='dds_list', cache=TRUE}
+```{r rm_auxin, dependson='dds_list_KD', cache=TRUE}
 # remove auxin genes from dd_KDs.list.gene
 # use the above-calculated auxin genes, in WT/upsetplot
 auxin_genes <- list(
@@ -589,7 +518,6 @@ auxin_genes[['DLDPh_2024_gene']] <- auxin_genes[['all']] %>%
 for (nm in names(dds.list.gene)) {
     dds.list.gene[[nm]] <- dds.list.gene[[nm]][!rownames(dds.list.gene[[nm]]) %in% auxin_genes[[nm]],]
 }
-
 ```
 
 
@@ -669,7 +597,7 @@ res.list.gene[['LENG8_aux_gene']] <- list(
 )
 ```
 
-```{r attach_KD, cache=TRUE, dependson='results'}
+```{r attach_KD, cache=TRUE, dependson='results_gene_KD'}
 # Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#attach
 keytype <- 'ENSEMBL'
 columns <- c('SYMBOL', 'UNIPROT', 'ALIAS')
@@ -684,7 +612,6 @@ for (name in names(res.list.gene)){
         res.list.gene[[name]][['res']][cols] <- gene.meta[rownames(res.list.gene[[name]][['res']]), cols]
     }
 }
-
 ```
 
 
@@ -707,272 +634,6 @@ dds_list <- dds.list.gene
 knitr::kable(summarize_res_list(res.list.gene))
 ```
 
-For each comparison there is a tab and under each tab are the following:
-
-- summary of results (the line from the summary table above for this comparison)
-- Normalized counts plots for the top 3 upregulated genes
-- Normalized counts plots for the top 3 down-regulated genes
-- an M-A plot
-- a p-value histogram
-- plot LFC vs. intron number
-- plot LFC vs. intron number for significant genes changing > 20% and associated KS tests
-- plot intron number vs. exonic gene length
-- plot intron number vs. exonic gene length for significant genes changing > 20% and associated KS tests
-
-
-See the [Background and help](#Help) section for details on these.
-
-
-```{r reportresults_gene_KD, results='asis'}
-
-add_cols <- c('symbol', 'alias')
-for (name in names(res.list.gene)){
-  dds.i <- dds.list.gene[[ res.list.gene[[name]][['dds']] ]]
-
-  res.i <- res.list.gene[[name]][['res']]
-  label <- res.list.gene[[name]][['label']]
-
-  mdcat('### ', label, ' {.tabset}')
-  mdcat('#### Summary of results')
-  print(knitr::kable(my_summary(res.i, res.list.gene[[name]][['dds']] , label)))
-#  mdcat('### Normalized counts of top 3 upregulated genes')
-#  print(counts.plot(counts.df(dds.i, res.i, sel.genes=lfc.filter(res.i),
-#                              label='SYMBOL', rank.col='padj'),
-#                    3))
-#  ggsave(paste0(NUP, "/figures/top3_upregulated_", name, "_genes.pdf"))
-#  mdcat('- [', NUP, '/figures/top3_upregulated_', name, '_genes.pdf]', '(',
-#        NUP, '/figures/top3_upregulated_', name, '_genes.pdf)')
-#
-#  mdcat('### Normalized counts of top 3 downregulated genes')
-#  print(counts.plot(counts.df(dds.i, res.i, sel.genes=lfc.filter(res.i, reverse=TRUE),
-#                              label='SYMBOL', rank.col='padj'),
-#                    3))
-#  ggsave(paste0(NUP, "/figures/top3_downregulated_", name, "_genes.pdf"))
-#  mdcat('- [', NUP, '/figures/top3_downregulated_', name, '_genes.pdf]', '(',
-#        NUP, '/figures/top3_downregulated_', name, '_genes.pdf)')
-
-  # NOTE: gene labels --------------------------------------------------------
-  #   By default we plot the symbols of the top 10 upregulated or downregulated
-  #   genes, with the lowest padj. To change this behavior edit the following
-  #   lines
-  res.i <- res.i[order(res.i$padj),]
-
-  genes.to.label <- res.i[1:10, 'SYMBOL']
-
-  df_res_i_20 <- filter(as.data.frame(res.i), log2FoldChange >= 0.263 | log2FoldChange <= -0.322) %>%
-      filter(padj <= alpha)
-  # simplify the gene_type
-  df_res_i_20['simpl_type'] <-  df_res_i_20['gene_type']
-  df_res_i_20 <- df_res_i_20 %>%
-      mutate(simpl_type = replace(simpl_type, 
-                                  grepl('pseudogene', simpl_type),
-                                  'pseudogene')) %>%
-      mutate(simpl_type = replace(simpl_type, 
-                                  !simpl_type %in% c('miRNA', 'lincRNA', 'protein_coding',
-                                                       'antisense', 'pseudogene',
-                                                       'non_coding', 'pseudogene'),
-                                  'other'))
-
-  mdcat('#### M-A plot')
-  subchunkify(print(plotMA_label(res.i, genes_to_label=genes.to.label, label_column='SYMBOL')),
-        paste0('ma_', name))
-  ggsave(paste0(NUP, "/figures/MAplot_", name, "_genes.pdf"))
-  mdcat('- [', NUP, '/figures/MAplot_', name, '_genes.pdf]', '(',
-        NUP, '/figures/MAplot_', name, '_genes.pdf)')
-
-  mdcat('#### M-A plot 20% up and down regulated and significant')
-  if (dim(df_res_i_20)[1] > 0) {
-    subchunkify(print(plotMA_label(df_res_i_20, genes_to_label=genes.to.label, label_column='SYMBOL')),
-            paste0('ma20_', name))
-    ggsave(paste0(NUP, "/figures/MAplot_20_", name, "_gene.pdf"))
-    mdcat('- [', NUP, '/figures/MAplot_20_', name, '_gene.pdf]', '(',
-        NUP, '/figures/MAplot_20_', name, '_gene.pdf)')
-  } else {
-      cat('\n\nNot enough genes to plot\n\n')
-  }
-
-  mdcat('#### P-value distribution')
-  print(pval_hist(res.i))
-  ggsave(paste0(NUP, "/figures/pval_dist_", name, "_genes.pdf"))
-  mdcat('- [', NUP, '/figures/pval_dist_', name, '_genes.pdf]', '(',
-        NUP, '/figures/pval_dist_', name, '_genes.pdf)')
-
-  mdcat('#### Plot of LFC vs. Introns')
-  # simplify the gene_type
-  res.i['simpl_type'] = res.i['gene_type']
-  res.i <- as.data.frame(res.i) %>%
-      mutate(simpl_type = replace(simpl_type,
-                                  grepl('pseudogene', simpl_type),
-                                  'pseudogene')) %>%
-      mutate(simpl_type = replace(simpl_type, 
-                                  !simpl_type %in% c('miRNA', 'lincRNA', 'protein_coding',
-                                                       'antisense', 'pseudogene',
-                                                       'non_coding', 'pseudogene'),
-                                  'other'))
-
-  graph <- ggplot(data = as.data.frame(res.i)) +
-      geom_point(mapping = aes(x = intron_nb,y = log2FoldChange, color = simpl_type))
-  print(graph)
-  ggsave(paste0(NUP, "/figures/LFC_vs_intron_", name, "_genes.pdf"))
-  mdcat('- [', NUP, '/figures/LFC_vs_intron_', name, '_genes.pdf]', '(',
-        NUP, '/figures/LFC_vs_intron_', name, '_genes.pdf)')
-
-  mdcat('#### Plot of LFC vs. Introns (20% up and down regulated and significant)')
-  if (dim(df_res_i_20)[1] > 0) {
-    intron_ks <- ks.test(x = df_res_i_20$intron_nb, y = res.i$intron_nb)
-    mdcat('\nKS test for intron number. The distribution of intron number of genes significant ',
-        'and that changed > 20% in the contrast is compared to the intron number of all genes.\n')
-    print(intron_ks)
-
-    lfc_ks <- ks.test(x = df_res_i_20$log2FoldChange, y = res.i$log2FoldChange)
-    mdcat('KS test for Log2 fold change. The distribution of LFC of genes significant and ',
-        'that changed > 20% in the contrast is compared to the LFC of all genes.\n')
-    print(lfc_ks)
-
-    graph <- ggplot(data = as.data.frame(df_res_i_20)) +
-      geom_point(mapping = aes(x = intron_nb,y = log2FoldChange, color = simpl_type))
-    print(graph)
-    ggsave(paste0(NUP, "/figures/LFC_vs_intron_20_", name, "_gene.pdf"))
-    mdcat('- [', NUP, '/figures/LFC_vs_intron_20_', name, '_gene.pdf]', '(',
-        NUP, '/figures/LFC_vs_intron_20_', name, '_gene.pdf)')
-  } else {
-    cat('\n\nNot enough genes to plot\n\n')
-  }
-
-  mdcat('#### Plot of Introns vs. gene length')
-  mdcat('LFCs of NA value are plotted in grey.')
-  # for plotting purpose, sort the NA first, then absolute value of LFC, to have larger changes on top
-  sort_res.i <- arrange(as.data.frame(res.i), desc(is.na(log2FoldChange)), abs(log2FoldChange)) %>%
-      filter(exonic.gene.sizes > 0)
-
-  graph <- ggplot(data = sort_res.i) +
-      geom_point(mapping = aes(x = exonic.gene.sizes, y = intron_nb, color = log2FoldChange)) +
-      scale_color_gradient2(low = "red", mid = "white", high = "blue", midpoint = 0)
-
-  print(graph)
-
-  ggsave(paste0(NUP, "/figures/intron_nb_vs_gene_len", name, "_gene.pdf"))
-  mdcat('- [', NUP, '/figures/intron_nb_vs_gene_len', name, '_gene.pdf]', '(',
-        NUP, '/figures/intron_nb_vs_gene_len', name, '_gene.pdf)')
-
-  mdcat('#### Plot of Introns vs. gene length (zoomed-in on introns < 75 and gene length < 50000') 
-  less_res.i <- filter(sort_res.i,intron_nb < 75, exonic.gene.sizes < 50000)
-  graph <- ggplot(data = less_res.i) +
-      geom_point(mapping = aes(x = exonic.gene.sizes, y = intron_nb, color = log2FoldChange)) +
-      scale_color_gradient2(low = "red", mid = "white", high = "blue", midpoint = 0) +
-      xlim(0, 50000) + ylim(0,75)
-
-  print(graph)
-  ggsave(paste0(NUP, "/figures/intron_nb_vs_gene_len_", name, "_closer_gene.pdf"))
-  mdcat('- [', NUP, '/figures/intron_nb_vs_gene_len_', name, '_closer_gene.pdf]', '(',
-        NUP, '/figures/intron_nb_vs_gene_len_', name, '_closer_gene.pdf)')
-
-  mdcat('#### Plot of Introns vs. gene length (20% up and down regulated and significant)')
-  if (dim(df_res_i_20)[1] > 0) {
-    mdcat('LFCs of NA value are plotted in grey.')
-    mdcat('The graph is zoomed-in for visual purpose but the KS tests are done on the full range.')
-    # after reading the goal again, I think here we should compare the sig transcripts in the contrasts vs
-    # ALL transcripts to say whether the significant genes are shorter than expected by chance
-    intron_ks <- ks.test(x = df_res_i_20$intron_nb, y = res.i$intron_nb)
-    cat('\nKS test for intron number. The distribution of intron number of genes significant and that changed > 20% in the contrast is compared to the intron number of all genes.\n')
-    print(intron_ks)
-    gene_length <- ks.test(x = df_res_i_20$exonic.gene.sizes, y = res.i$exonic.gene.sizes)
-    cat('KS test for exonic gene length. The distribution of gene length of genes significant and that changed > 20% in the contrast is compared to the gene length of all genes.\n')
-    print(gene_length)
-
-    sort_res.i20 <- arrange(df_res_i_20, desc(is.na(log2FoldChange)), abs(log2FoldChange)) %>% 
-      filter(exonic.gene.sizes > 0, intron_nb < 75, exonic.gene.sizes < 50000)
-
-    graph <- ggplot(data = sort_res.i20) +
-      geom_point(mapping = aes(x = exonic.gene.sizes, y = intron_nb, color = log2FoldChange)) +
-      scale_color_gradient2(low = "red", mid = "white", high = "blue", midpoint = 0) +
-      xlim(0, 50000) + ylim(0,75)
-
-    print(graph)
-    ggsave(paste0(NUP, "/figures/intron_nb_vs_gene_len_20", name, "_gene.pdf"))
-    mdcat('- [', NUP, '/figures/intron_nb_vs_gene_len_20', name, '_gene.pdf]', '(',
-        NUP, '/figures/intron_nb_vs_gene_len_20', name, '_gene.pdf)')
-  } else {
-    cat('\n\nNot enough genes to plot\n\n')
-  }
-}
-
-```
-
-```{r selections_gene_KD, cache=TRUE, dependson='attach'}
-# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#selections
-# FC with 20% upregulated is equivalent to log2(1.2)=0.263 and a FC of 20% down regulated is log2(.8)=-0.322
-
-sel.list <- list()
-for (name in names(res.list.gene)){
-  res <- res.list.gene[[name]][['res']]
-
-  sel.list[[name]] <- list(
-    changed=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='changed'),],
-    up=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='up'),],
-    dn=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='dn'),],
-    up20=res[get_sig(res, alpha=alpha, lfc_thresh=0.263, direction='up'),],
-    dn20=res[get_sig(res, alpha=alpha, lfc_thresh=0.322, direction='dn'),]
-    )
-}
-
-# Keep track of our sel.list entries, here just using the last one
-sel.names <- names(sel.list[[name]])
-```
-
-```{r upsetplots_gene_KD, results='asis', cache=TRUE, dependson='selections_gene'}
-# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#upsetplots
-
-plot.upset <- function(sel.list.key, label) {
-    mdcat("### UpSet plot: ", label)
-    ll <- lapply(sel.list, function (x) rownames(x[[sel.list.key]]))
-    ll <- ll[lapply(ll, length) > 0]
-    if (length(ll) > 1) {
-        print(upset(fromList(ll), order.by='freq', nsets=length(ll)))
-        outfile <- file.path(NUP, 'upset_plots', paste0(label, '_genes.tsv'))
-        lldf <- rownames.first.col(fromList.with.names(ll))
-
-        # add tx_len and intron nb, they don;t change between contrast, can use any
-        df1 <- as.data.frame(res.list.gene[[1]][['res']])[c('gene', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')]
-        names(df1) <- c('names', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')
-        lldf <- merge(as.data.frame(lldf), df1, by = c("names"), all.x = TRUE, all.y = FALSE)
-
-        write.table(lldf, file=outfile, sep='\t', row.names=FALSE)
-        mdcat('- [', outfile, ']', '(', outfile, ')')
-        pdf.file <- file.path(NUP, 'upset_plots', paste0(label, '_genes.pdf'))
-        dev.copy(pdf, file=pdf.file)
-        dev.off()
-        mdcat('- [', pdf.file, ']', '(', pdf.file, ')')
-
-    } else {
-        mdcat('not enough contrasts with upregulated genes')
-    }
-}
-
-
-if (length(res.list.gene) > 1){
-
-    dir.create(paste0(NUP, '/upset_plots'), showWarnings=FALSE)
-
-    mdcat("## Gene UpSet plots {.tabset}")
-    mdcat("Here we gather together all the interesting gene sets into an ",
-          "[UpSet plot](http://caleydo.org/tools/upset/). These plots show ",
-          "the combinatorial overlaps of genes found to be up or down ",
-          "across the different contrasts performed. It's much like a ",
-          "Venn diagram, but easier to interpret and can scale to many comparisons. ",
-          "A TSV file is linked under each plot. This file has rows for each ",
-          "gene and columns for each contrast. A `1` indicates that gene was found to be ",
-          "up/down/changed in that contrast. "
-    )
-    mdcat('Upset plots were generated on all significant genes, as well as on the',
-          ' significant genes that changed > 20%.')
-    for (name in names(sel.list[[1]])){
-        print(plot.upset(name, name))
-    }
-}
-```
-
-
 
 
 ## Gene Exported results
@@ -980,7 +641,7 @@ if (length(res.list.gene) > 1){
 The files below are TSVs that can be opened in Excel:
 
 
-```{r export_genes, results='asis'}
+```{r export_genes, results='asis', cache=TRUE, dependson='attach_KD'}
 # Write out files for full and each selection, and create a link to them in the
 # HTML generated by this RMarkdown.
 for (name in names(res.list.gene)){
@@ -1010,18 +671,6 @@ if (length(names(res.list.gene)) > 1) {
         df2 <- merge(df2, df1, by = c("gene"))
     }
 }
-# add the counts, 
-#ctsdf <- as.data.frame(txigene[[1]]$abundance)
-#names(ctsdf) <- rownames(colData[[1]])
-#if (strip.dotted.version){
-#    rownames(ctsdf) <- sapply(strsplit(rownames(ctsdf), '.', fixed=TRUE),
-#                            function (x) {ifelse(grepl('_', x[2]),
-#                                                 paste(x[1], x[2], sep='.'),
-#                                                 x[1])}
-#                            )
-#}
-#ctsdf <- rownames_to_column(ctsdf, "gene")
-#df2 <- merge(df2, ctsdf, by = c("gene"))
 
 mdcat('### Merged results')
 write.table(df2, file=paste0(NUP , '/', NUP, '_merged_gene.tsv'), sep = '\t', quote = FALSE, row.names = FALSE)
@@ -1033,17 +682,19 @@ mdcat('- [', NUP , '/', NUP, '_merged_gene.tsv](', NUP , '/', NUP,
 ## Clustered heatmaps of DEG
 
 
-
-```{r mclust_funcs, results='hide', cache = TRUE}
-# set the seed for reproducibility
-
+```{r seed}
+# set the seed for reproducibility, but don't cache it
 set.seed(1)
+```
 
+
+```{r mclust_funcs, results='hide'}
 add_mclust_clusters <- function(df.i) {
-    print(grepl("log2FoldChange", colnames(df.i), perl = T))
+    #print(grepl("log2FoldChange", colnames(df.i), perl = T))
     temp.df <- as.matrix(df.i[ , grepl("log2FoldChange", colnames(df.i), perl = T)]) # a temp matrix for k means. 
     temp.df[ is.na(temp.df) ] <- 0
 
+    # original
     #d_clust <- Mclust(as.matrix(temp.df), G=5:25)
     # provision on subsample, to work with large datasets
     subsampling <- min(1e3, nrow(temp.df))
@@ -1109,7 +760,7 @@ plot_clust_hm <- function(df.i, label, outdir) {
 }
 ```
 
-```{r import_df2, results='hide', cache=TRUE}
+```{r import_df2, results='hide', cache=TRUE, dependson='export_gene'}
 # split the res.list LFCs by batch
 #c make empty list of batch names
 batches <- lapply(dds.list.gene, function(x) { list()}) 
@@ -1120,7 +771,6 @@ for (nm in names(res.list.gene)) {
 }
 
 dfs <- lapply(batches, function(b) { df2 %>% select(any_of(constant_cols), contains(b))})
-
 ```
 
 
@@ -1129,8 +779,8 @@ dfs <- lapply(batches, function(b) { df2 %>% select(any_of(constant_cols), conta
 dfs_cl <- lapply(dfs, add_mclust_clusters)
 ```
 
-```{r signif, cache=TRUE, dependson='import_df2'}
-# get list og significant genes per batch
+```{r signif}
+# get list og significant genes per batch:
 sig_genes <- lapply(dfs, function(x) {
     idx <- x %>%
         select(contains('padj'))
@@ -1142,14 +792,16 @@ sig_genes <- lapply(dfs, function(x) {
     return(sig_gn)
 })
 
-# cluster the significant genes, still per batch
+# cluster the significant genes, again per batch
 dfs_cl_sig <- list()
+
 for (bt in names(dfs)) {
     dfs_cl_sig[[bt]] <- add_mclust_clusters(dfs[[bt]] %>% filter(gene %in% sig_genes[[bt]]) )
 }
+
 ```
 
-```{r merge_batches, cache=TRUE, dependson='import_df2'}
+```{r merge_batches}
 merged <- list()
 
 # 2024 samples together
@@ -1184,52 +836,6 @@ for (bt in names(merged_cl_sig)) {
 ```
 
 
-
-
-### All genes, per batch {.tabset}
-
-```{r plot_clust_transcript, results='asis', fig.width=10, fig.height=8}
-dfs_cl_bak <- dfs_cl
-
-for (bt in names(batches)) {
-    cat(paste0('\n\n#### ', bt, '\n'))
-    plot_clust_hm(dfs_cl[[bt]], paste0(bt, '_per_batch'), NUP)
-    fn <- paste0(NUP, '/', bt, '_per_batch.tsv')
-    write.table(dfs_cl[[bt]], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
-    cat(paste0('- [', fn, '](', fn, '): results in TSV'))
-}
-
-```
-
-### Significant genes, per batch {.tabset}
-
-Significant at FDR <= 0.05.
-
-```{r plot_clust_transcript_sig, results='asis', fig.width=10, fig.height=8}
-for (bt in names(batches)) {
-    cat(paste0('\n\n#### ', bt, '\n'))
-    plot_clust_hm(dfs_cl_sig[[bt]], paste0(bt, '_per_batch_significant_genes'), NUP)
-    fn <- paste0(NUP, '/', bt, '_per_batch_significant_genes.tsv')
-    write.table(dfs_cl_sig[[bt]], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
-    cat(paste0('- [', fn, '](', fn, '): results in TSV'))
-}
-
-```
-
-
-```{r plot_clust_allbatches, results='asis', fig.width=10, fig.height=8, eval=FALSE}
-cat('\n\n### All genes, all samples {.tabset}\n\n')
-
-for (bt in names(batches)) {
-    cat(paste0('\n\n## ', bt, '\n'))
-    plot_clust_hm(dfs_cl[[bt]], paste0(bt, '_all_samples'), NUP)
-    fn <- paste0(NUP, '/', bt, '_all_samples.tsv')
-    write.table(dfs_cl[[bt]], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
-    cat(paste0('- [', fn, '](', fn, '): results in TSV'))
-}
-
-```
-
 ### Significant genes, all samples {.tabset}
 
 Significant at FDR <= 0.05.
@@ -1243,7 +849,6 @@ for (bt in names(merged_cl_sig)) {
     cat(paste0('- [', fn, '](', fn, '): results in TSV'))
 
 }
-
 ```
 
 
