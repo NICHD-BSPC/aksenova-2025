@@ -37,7 +37,6 @@ if (!requireNamespace('txdbmaker', quietly = TRUE)) {
 
 ```{r configs, cache=TRUE}
 # ----------------------------
-# TO DO: move to a config.yaml file
 config <- list(
   'sampletable_fn' = "../config/sampletable.tsv",
 
@@ -213,47 +212,17 @@ for (kdstrain in config[['kdstrain']]) {
 }
 ```
 
-# DEU results {.tabset}
 
-For each contrast, a TSV file summarizes the raw counts, Log2-Fold-Change auxin vs. control, adjusted p-value,
-common gene name, for each of the exons present in the hg38 annotation. This TSV can be sorted to identify
-interesting genes to look up in the DEXSeq report ``testForDEU.html``. This html file lists all genes with
-significantly changed exon(s). Links to the genes will display graph with the significant exons in pink and
-detailed results for that gene.
+# Summary {.tabset}
 
-
-```{r print_report, results='asis', cache=TRUE, dependson='dexseqdataset'}
+```{r save_tsv, results='asis'}
+tsv_list <- list()
 # we can use the original GTF to add the SYMBOL
 lookup <- gtf %>%
   as.data.frame() %>%
   dplyr::select(gene_id, gene_name) %>%
   distinct()
 rownames(lookup) <- lookup[['gene_id']]
-extraCols <- lookup[DEXSeq::geneIDs(dxd),] %>%
-  mutate(SYMBOL = gene_name) %>%
-  dplyr::select(SYMBOL)
-
-# DEXSeq results HTML report will be saved in the DEXSeqHTML directory
-for (kdstrain in config[['kdstrain']]) {
-  cat(paste0('\n\n## ', kdstrain, '\n\n'))
-
-  outdir <- paste0('exon/DEXSeqReport_', kdstrain)
-  dir.create(outdir, showWarnings = FALSE)
-  DEXSeq::DEXSeqHTML(
-    res_list[[kdstrain]],
-    path = outdir,
-    extraCols=extraCols, 
-    fitExpToVar="group", FDR=0.1, color=c("#FF000080", "#0000FF80"))
-  cat(paste0(
-    '\n\n- [', outdir, '/testForDEU_', kdstrain, '.html](', outdir, '/testForDEU_', kdstrain, '.html)\n\n'
-  ))
-}
-```
-
-## Summary {.tabset}
-
-```{r save_tsv, results='asis'}
-tsv_list <- list()
 
 for (kdstrain in config[['kdstrain']]) {
   cat(paste0('\n\n## ', kdstrain, '\n\n'))
@@ -263,21 +232,6 @@ for (kdstrain in config[['kdstrain']]) {
     dplyr::select(-transcripts) %>%
     mutate(transcript_id = rownames(res_list[[kdstrain]])) %>%
     dplyr::select(transcript_id, groupID, featureID, gene_name, everything())
-
-  outdir <- paste0('exon/DEXSeqReport_', kdstrain)
-  tsv_fn <- paste0(outdir, '/dexseq_summary_', kdstrain, '.tsv')
-  write.table(tsv_list[[kdstrain]] , tsv_fn,
-    sep = '\t', col.names = TRUE, row.names = FALSE, quote = FALSE)
-  cat(paste0('\n\n- [', tsv_fn, '](', tsv_fn, ')\n\n'))
-
-  cat('\n\nThe following columns are included in the TSV file:\n\n')
-
-  # Get descriptions of each column in the results object
-  #results_col_descriptions <- S4Vectors::mcols(res_i)$description
-  data.frame(elementMetadata(res_list[[kdstrain]])) %>%
-    dplyr::select(-type) %>%
-    filter(description != 'list of transcripts overlapping with the exon') %>%
-    knitr::kable()
 
   # Make a table of the number of significantly differentially used exons
   alpha <- 0.1
@@ -294,129 +248,6 @@ for (kdstrain in config[['kdstrain']]) {
 }
 ```
 
-## Plots
-
-```{r plots, results='asis'}
-# MA-plots
-cat('\n\n### MA-plot {.tabset}\n\n')
-
-for (kdstrain in config[['kdstrain']]) {
-  cat(paste0('\n\n#### ', kdstrain, '\n\n'))
-
-  DEXSeq::plotMA(res_list[[kdstrain]], alpha=alpha, ylim=NULL, cex=0.8)
-}
-# Add interactive MA plot version displaying gene names. DESeq2::plotMA does not return ggplot object, make
-# a copycat one
-#copycat_plotMA <- function(tsv_i, alpha_i=alpha, y_lim=15) {
-#  lfc_col <- names(res_i)[grepl('log2fold_', names(res_i))]
-#  res_i_ma <- tsv_i %>% 
-#    filter(!is.na(padj)) %>%
-#    dplyr::mutate(
-#      log2FoldChangeGRAPH = ifelse(
-#        abs(get(lfc_col)) >= y_lim,
-#        sign(get(lfc_col)) * y_lim,
-#        get(lfc_col)),
-#      color_i = ifelse(padj < alpha_i, 'red3', 'grey30'),
-#      shape_i = ifelse(get(lfc_col) >= y_lim, '2', ifelse(get(lfc_col) <= -y_lim, '6', '16')),
-#      log2fold_change = get(lfc_col)
-#    )
-#
-#  p1 <- ggplot(data = res_i_ma,
-#    aes(x = exonBaseMean, y = log2FoldChangeGRAPH, color=color_i, shape=shape_i,
-#      label=transcript_id, gene_name=gene_name, LFC=log2fold_change)) +
-#    geom_point(size = 1.5) +
-#    scale_color_manual(breaks = unique(res_i_ma$color_i),
-#                        values=unique(res_i_ma$color_i)) +
-#    scale_shape_manual(breaks = unique(res_i_ma$shape_i),
-#                        values=as.integer(unique(res_i_ma$shape_i))) +
-#    geom_hline(yintercept=0, color='red', size=1.5, alpha=0.5) +
-#    scale_x_log10() +
-#    scale_y_continuous(breaks=seq(-15,15,5)) + 
-#    theme_classic() +
-#    theme(legend.position = "none")
-#
-#  return(p1)
-#}
-#
-#cat('\n\n### MA-plot interactive\n\n')
-#cat('\n\nThe very large number of exomic parts made the interactive MA plot too demanding in ressources and was
-#  making the page impossible to navigate. This is why only the significant DEU are represented on the interactive
-#  MA-plot.\n\n')
-#copycat_plotMA(tsv_i %>% filter(padj <= alpha)) %>% ggplotly()
-
-# Volcano plots
-plot_volcano <- function(res,
-                         lfc_col,
-                         fdr_thres=0.1,
-                         fd_thres=0,
-                         fc_lim=NULL
-                         ){
-  # convert res to data frame
-  res <- data.frame(res)
-
-  # rename log2fold_contrast column
-  res[['log2FoldChange']] <- res[[lfc_col]]
-
-  # if y limits not specified
-  if(is.null(fc_lim)){
-    fc_lim <- range(res$log2FoldChange, na.rm=TRUE)
-    fc_lim[1] <- floor(fc_lim[1])
-    fc_lim[2] <- ceiling(fc_lim[2])
-  }
-
-  # get data frame of genes outside plot limits
-  up.max <- res[res$log2FoldChange > fc_lim[2],]
-  up.max$log2FoldChange <- rep(fc_lim[2], dim(up.max)[1])
-  up.max <- data.frame(genes=rownames(up.max), up.max)
-
-  down.max <- res[res$log2FoldChange < fc_lim[1],]
-  down.max$log2FoldChange <- rep(fc_lim[1], dim(down.max)[1])
-  down.max <- data.frame(genes=rownames(down.max), down.max)
-
-  # get data frame of DE genes
-  de.list <- res[res$padj < fdr_thres &
-                 !is.na(res$padj) &
-                 abs(res$log2FoldChange) >= fd_thres,]
-  de.list <- data.frame(genes=rownames(de.list), de.list)
-
-  # get data frame of DE genes outside plot limits
-  up.max.de <- up.max[rownames(up.max) %in% rownames(de.list),]
-  down.max.de <- down.max[rownames(down.max) %in% rownames(de.list),]
-
-  # create ggplot with appropriate layers
-  p <- ggplot2::ggplot(res, ggplot2::aes(log2FoldChange, -log10(padj), label=transcript_id, gene_name=gene_name)) +
-    ggplot2::geom_point(col="gray40") +
-    ggplot2::xlim(fc_lim[1], fc_lim[2]) +
-    ggplot2::theme_bw() +
-    ggplot2::theme(panel.grid.major=ggplot2::element_blank(), panel.grid.minor=ggplot2::element_blank())
-
-  p <- p + ggplot2::geom_point(data=up.max, col="gray40", pch=2)                 # add points above max y
-  p <- p + ggplot2::geom_point(data=down.max, col="gray40", pch=6)               # add points below min y
-
-  p <- p + ggplot2::geom_point(data=de.list, col="red3")                          # add DE points
-  p <- p + ggplot2::geom_point(data=up.max.de, col="red3", pch=2)                 # add DE points above max y
-  p <- p + ggplot2::geom_point(data=down.max.de, col="red3", pch=6)               # add DE points below min y
-
-  return(p)
-
-}
-
-cat('\n\n### Volcano-plot {.tabset}\n\n')
-
-for (kdstrain in config[['kdstrain']]) {
-  cat(paste0('\n\n#### ', kdstrain, '\n\n'))
-
-  plot_volcano(tsv_list[[kdstrain]],
-    lfc_col = names(tsv_list[[kdstrain]])[grepl('log2fold_', names(tsv_list[[kdstrain]]))])
-
-#cat('\n\n### Volcano interactive\n\n')
-#cat('\n\nThe very large number of exomic parts made the interactive plot too demanding in ressources and was
-#  making the page impossible to navigate. This is why only the significant DEU are represented on the interactive
-#  plot.\n\n')
-#plot_volcano(tsv_i %>% filter(padj <= alpha), lfc_col = names(tsv_i)[grepl('log2fold_', names(tsv_i))]) %>% ggplotly()
-
-}
-```
 
 
 # sessionInfo

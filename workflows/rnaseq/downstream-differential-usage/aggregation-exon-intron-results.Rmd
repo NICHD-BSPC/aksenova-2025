@@ -14,8 +14,6 @@ knitr::opts_chunk$set(
   warning=FALSE,
   message=FALSE,
   cache.lazy = FALSE
-#  cache.extra_file_dep_1 = file.info('../downstream-differential-exon-usage/DEXSeqReport_aggregation/CLustering_number_sig_exon_per_gene.tsv')$mtime,
-#  cache.extra_file_dep_1 = file.info('../downstream-differential-intron-usage/DEXSeqReport_aggregation/CLustering_number_sig_intron_per_gene.tsv')$mtime
 )
 ```
 
@@ -30,7 +28,6 @@ library(ggplot2)
 
 ```{r configs, cache=TRUE}
 # ----------------------------
-# TO DO: move to a config.yaml file
 features <- c('exon', 'intron')
 outdir <- 'aggregated_results'
 dir.create(outdir)
@@ -51,9 +48,6 @@ config <- list(
   # DEXseq RDS object
   'rds_exon' = list(),
   'rds_intron' = list()
-  # output files after aggregation
-#  'exon_fn' = '../downstream-differential-exon-usage/DEXSeqReport_aggregation/CLustering_number_sig_exon_per_gene.tsv',
-#  'intron_fn' = '../downstream-differential-intron-usage/DEXSeqReport_aggregation/CLustering_number_sig_intron_per_gene.tsv'
 )
 
 for (kd in kd_list) {
@@ -122,24 +116,6 @@ for (ft in features) {
     tibble::column_to_rownames(var="transcriptID")
   # exons missing in a res_i are NA in the sig_matrix, convert to 0 because not significant padj
   sig_matrix[[ft]][is.na(sig_matrix[[ft]])] <- 0
-
-# store the LFCs
-#lfc_matrix <- lapply(names(res_list), function(x) {
-#  tmp <- res_list[[x]] %>%
-#    as.data.frame() %>%
-#    dplyr::select(starts_with('log2fold_'), genomicData.seqnames, genomicData.start, genomicData.end,
-#      genomicData.width, genomicData.strand) %>%
-#    mutate(
-#      transcriptID = rownames(.))
-#  tmp[[x]] <- tmp[[ names(tmp)[grepl('log2fold_', names(tmp))] ]]
-#  tmp %>%
-#    dplyr::select(-starts_with('log2fold_'))
-#})
-#lfc_matrix <- purrr::reduce(.x = lfc_matrix, merge,
-#    by = c('transcriptID', 'genomicData.seqnames', 'genomicData.start', 'genomicData.end',
-#      'genomicData.width', 'genomicData.strand'), all = T) %>%
-#  tibble::remove_rownames() %>%
-#  tibble::column_to_rownames(var="transcriptID")
 
 
   # identify genes with significant exon
@@ -215,9 +191,13 @@ To plot the heatmap, the same function developped for the DE analysis clustered 
 
 The second tab shows the LFCs of the significant exons in a heatmap.
 
-```{r heatmap_split, results='asis', cache=TRUE, dependson='sig_matrix'}
+```{r seed}
+# do not cache the seed
 set.seed(1)
+```
 
+
+```{r heatmap_split, results='asis', cache=TRUE, dependson='sig_matrix'}
 add_mclust_clusters <- function(df.i) {
     temp.df <- as.matrix(df.i) # a temp matrix for k means. 
     temp.df[ is.na(temp.df) ] <- 0
@@ -307,182 +287,8 @@ for (ft in features) {
   plot_clust_hm(sig_ratios_cl, label=paste0('number_sig_', ft, '_per_gene'), outdir_i=outdir)
 
 }
-# plot LFCs of sig exons
-# remove non sig exons
-#idx <- rowSums(sig_matrix %>% dplyr::select(-starts_with('genomicData'))) > 0
-#sub_lfc_matrix <- add_mclust_clusters(
-#  lfc_matrix[idx,] %>% dplyr::select(-starts_with('genomicData'))
-#  )
-#
-#cat('\n\n## LFC auxin vs. control of significant exons in any contrast\n\n')
-#plot_clust_hm(sub_lfc_matrix, label='LFC_significant_exon', outdir_i=outdir, lims=c(-2,2))
+
 ```
-
-# DEXseq HTML reports containing all LENG8 genes with significant exons
-
-In order to compare the samples variation for a given gene and in all strains, we took the list of
-LENG8 genes with significant exons, and generated DEXseq reports on those genes, for all other strains.
-
-
-```{r print_report, results='asis', cache=TRUE, dependson='sig_matrix'}
-## get LENG8 genes with significant exon
-#genes_to_plot <- gene_sig_matrix %>%
-#  as.data.frame() %>%
-#  filter(LENG8 > 0) %>%
-#  dplyr::select(geneID) %>%
-#  unlist()
-#
-#for (kd in kd_list) {
-#  if(kd == 'LENG8') next # don't need it, same as in LENG8 directry
-#  res_i <- res_list[[kd]]
-#
-#  extraCols <- lookup[res_i$groupID,] %>%
-#    mutate(SYMBOL = gene_name) %>%
-#    dplyr::select(SYMBOL)
-#  # reorder to match res_i rownames
-#  
-#  fn <- paste0('plots_LENG8-sig-genes_', kd, '.html')
-#  dir.create(paste0(outdir, '/', kd), showWarnings = FALSE)
-#
-#  DEXSeq::DEXSeqHTML(
-#    res_i,
-#    genes=genes_to_plot,
-#    path = paste0(outdir, '/', kd),
-#    file=fn,
-#    extraCols=extraCols, 
-#    fitExpToVar="group", FDR=0.1, color=c("#FF000080", "#0000FF80"))
-#  cat(paste0('\n\n- [', outdir, '/', kd, '/', fn, '](', outdir, '/', kd, '/', fn, ')\n\n'))
-#}
-```
-
-
-# Comparison with DEG {.tabset}
-
-Here we are trying to determine whether there is a correlation between the gene-level differential expression
-(DEG) and the differential exon usage.
-
-
-```{r deg, results='asis'}
-## ratio of DEU exons per genes
-#deu_i <- ( gene_sig_matrix %>%
-#    tibble::remove_rownames() %>%
-#    tibble::column_to_rownames(var="geneID")
-#  ) / (
-#    gene_exonnumber_matrix %>%
-#    tibble::remove_rownames() %>%
-#    tibble::column_to_rownames(var="geneID")
-#)
-## remove dot in gene names to match deg_i
-#deu_i[['gene']] <- lapply(rownames(deu_i), function(x) {str_split(x, '\\.')[[1]][[1]]}) %>%
-#  unlist()
-#
-## store the padj, want to collapse to best padj per gene per strain
-#best_padj_matrix <- lapply(names(res_list), function(x) {
-#  tmp <- res_list[[x]] %>%
-#    as.data.frame() %>%
-#    dplyr::select(padj) %>%
-#    mutate(transcriptID = rownames(.)) %>%
-#    tidyr::separate(col=transcriptID, into=c('gene_id', NA), sep=':') %>%
-#    group_by(gene_id) %>%
-#    summarise( best_DEU_padj = min(padj, na.rm=TRUE))
-#})
-#names(best_padj_matrix) <- names(res_list)
-#
-#
-#for (kd in kd_list) {
-#  cat(paste0('\n\n## ', kd, ' {.tabset}\n\n'))
-#  # get the DE results
-#  deg_i <- read.csv(config[['de_res_fn']][[kd]], sep='\t')
-#  # merge deg and deu, deu has some dotted_PAR_Y gene names, so have to merge with keep all deu
-#  merged_i <- merge(
-#    deu_i %>% mutate(gene_id = rownames(.)) %>% dplyr::select(gene, gene_id, !!kd),
-#    deg_i %>% dplyr::select(gene, SYMBOL, baseMean, log2FoldChange, padj),
-#    on='gene',
-#    all.x=TRUE) %>%
-#    mutate(DEG_signif_padj = ifelse((padj < alpha) & !is.na(padj), 'significant', 'non_signif'),
-#           DEU_ratio = cut(get(kd), 
-#                   breaks=c(-1, 0, 0.2, 0.4, 0.6, 0.8, 1),
-#                   labels=c('0', '<0.2', '<0.4', '<0.6', '<0.8', '<1'))) 
-#  # merge best padj
-#  merged_i <- merge(merged_i, best_padj_matrix[[kd]], on='gene_id', all.x=TRUE)
-#
-#  # TO DO: make same plots, but with color by best padj
-#
-#
-#  # plot DEU best padj vs. DEG log2FoldChange, color by signif padj
-#  p1 <- ggplot(merged_i %>% filter(is.finite(best_DEU_padj)), aes(x=log2FoldChange, y=best_DEU_padj, color=DEG_signif_padj)) +
-#    geom_point(size=1.5) +
-#    scale_color_manual(breaks = c('non_signif', 'significant'),
-#                        values=c('grey30', 'red3')) +
-#    theme_classic() +
-#    ylab(paste0(kd, ' best DEU padj per gene')) +
-#    theme(legend.position = "none")
-#  cat('\n\n### DEU best padj per gene vs. DEG LFC\n\n')
-#  print(p1)
-#
-#  # plot DEU ratio vs. DEG log2FoldChange, color by signif padj
-#  p1 <- ggplot(merged_i, aes(x=log2FoldChange, y=get(kd), color=DEG_signif_padj)) +
-#    geom_point(size=1.5) +
-#    scale_color_manual(breaks = c('non_signif', 'significant'),
-#                        values=c('grey30', 'red3')) +
-#    theme_classic() +
-#    ylab(paste0(kd, ' ratio significant DEU per gene')) +
-#    theme(legend.position = "none")
-#  cat('\n\n### DEU ratio vs. DEG LFC\n\n')
-#  print(p1)
-#
-#  # plot MA of DEG, color by DEU ratio
-#  p2 <- ggplot(merged_i %>% arrange(-best_DEU_padj), aes(x=baseMean, y=log2FoldChange,
-#    color=best_DEU_padj, shape=DEG_signif_padj)) +
-#    geom_point(size=1.5) +
-#    scale_shape_manual(breaks = c('non_signif', 'significant'),
-#                        values=c(1, 16)) +
-#    scale_color_gradient(low="red", high="grey") +
-#    theme_classic() +
-#    scale_x_log10() 
-#  cat('\n\n### DEG MA-plot colored by DEU best padj per gene\n\n')
-#  print(p2)
-#
-#  # plot MA of DEG, color by DEU ratio
-#  p2 <- ggplot(merged_i %>% arrange(get(kd)), aes(x=baseMean, y=log2FoldChange,
-#    color=reorder(DEU_ratio, DEU_ratio), shape=DEG_signif_padj)) +
-#    geom_point(size=1.5) +
-#    scale_shape_manual(breaks = c('non_signif', 'significant'),
-#                        values=c(1, 16)) +
-#    scale_color_manual(breaks = c('0', '<0.2', '<0.4', '<0.6', '<0.8', '<1'),
-#                        values=c('grey30', 'lightgoldenrod', 'tan2', 'darkorange2', 'orangered', 'red')) +
-#    theme_classic() +
-#    scale_x_log10() 
-#  cat('\n\n### DEG MA-plot colored by DEU ratio\n\n')
-#  print(p2)
-#
-#  # Volcano plot
-#  p3 <- ggplot(merged_i %>% arrange(-best_DEU_padj), aes(x=log2FoldChange, y=-log10(padj),
-#    color=best_DEU_padj, shape=DEG_signif_padj)) +
-#    geom_point(size=1.5) +
-#    scale_shape_manual(breaks = c('non_signif', 'significant'),
-#                        values=c(1, 16)) +
-#    scale_color_gradient(low="red", high="grey") +
-#    theme_classic()  
-#  cat('\n\n### DEG Volcano-plot colored by DEU best padj per gene\n\n')
-#  print(p3)
-#
-#  # Volcano plot
-#  p3 <- ggplot(merged_i %>% arrange(get(kd)), aes(x=log2FoldChange, y=-log10(padj),
-#    color=reorder(DEU_ratio, DEU_ratio), shape=DEG_signif_padj)) +
-#    geom_point(size=1.5) +
-#    scale_shape_manual(breaks = c('non_signif', 'significant'),
-#                        values=c(1, 16)) +
-#    scale_color_manual(breaks = c('0', '<0.2', '<0.4', '<0.6', '<0.8', '<1'),
-#                        values=c('grey30', 'lightgoldenrod', 'tan2', 'darkorange2', 'orangered', 'red')) +
-#    theme_classic()  
-#  cat('\n\n### DEG Volcano-plot colored by DEU ratio\n\n')
-#  print(p3)
-#}
-#
-```
-
-
 
 
 
@@ -502,20 +308,6 @@ for (feature in features) {
     paste0(ft, '/DEXSeqReport_aggregation/Clustering_number_sig_', ft, '_per_gene.tsv'), sep='\t', check.names=FALSE)
 }
 
-# merge introns and exons results into a single matrix, as separate samples
-res_list[['both_separate']] <- merge(
-  res_list[[ features[[1]] ]] %>% rename_with(~ paste0(.x, '_', features[[1]])),
-  res_list[[ features[[2]] ]] %>% rename_with(~ paste0(.x, '_', features[[2]])),
-  by.x=paste0('geneID_', features[[1]]),
-  by.y=paste0('geneID_', features[[2]]),
-  all=TRUE)
-
-# if a gene was absent, that means 0 were significant
-res_list[['both_separate']][is.na(res_list[['both_separate']]) ] <- 0
-
-# rename geneID column
-names(res_list[['both_separate']])[startsWith(names(res_list[['both_separate']]), 'geneID')] <- 'geneID'
-
 # merge introns and exons, 1 concatenated column per sample
 res_list[['both_concat']] <- rbind(
   res_list[[ features[[1]] ]] %>% mutate(geneID = paste0(geneID, '_', features[[1]])),
@@ -533,11 +325,6 @@ To plot the heatmap, the same function developped for the DE analysis clustered 
 ```{r clustering, results='asis', cache=TRUE, dependson='sig_matrix'}
 # mclust needs count matrix
 clustered <- list()
-clustered[['both_separate']] <- res_list[['both_separate']] %>%
-  tibble::remove_rownames() %>%
-  tibble::column_to_rownames('geneID') %>%
-  dplyr::select(-cluster_exon, -cluster_intron) %>%
-  add_mclust_clusters()
 
 clustered[['both_concat']] <- res_list[['both_concat']] %>%
   tibble::remove_rownames() %>%
@@ -547,13 +334,10 @@ clustered[['both_concat']] <- res_list[['both_concat']] %>%
 
 ```
 
-# Heatmaps with gene clusters {.tabset}
-
-The following heatmaps were generated after calculating clusters of genes. Conditions (strains) were not clustered.
 
 
 ```{r heatmap_agg, results='asis', cache=TRUE, dependson='clustering'}
-plot_clust_hm <- function(df.i, label, outdir_i, lims=c(-1,1)) {
+plot_clust_hm2 <- function(df.i, label, outdir_i, lims=c(-1,1)) {
     # Plotting
     dm <- df.i %>% dplyr::select(-cluster)
     dm[ is.na(dm) ] <- 0
@@ -606,26 +390,9 @@ plot_clust_hm <- function(df.i, label, outdir_i, lims=c(-1,1)) {
     cat(paste0('\n\n- [', tsv_fn, '](', tsv_fn, ')\n\n'))
 }
 
-# reorder the columns to have introns next to their exons
-cols_order_i <- lapply(kd_list, function(x) {
-    paste0(x, '_', features)
-  }) %>%
-  unlist() %>%
-  c('cluster')
-
 outdir <- 'aggregated_results'
+dir.create(outdir, showWarnings = FALSE)
 
-cat('\n\n## Ratio of significant exon and intron in genes, exons and introns in separate columns\n\n')
-plot_clust_hm(
-  clustered[['both_separate']][cols_order_i],
-  label='ratio_sig_exon_or_intron_per_gene_separate_columns',
-  outdir_i=outdir)
-
-cat('\n\n## Ratio of significant exon and intron in genes, exons and introns concatenated per condition\n\n')
-plot_clust_hm(
-  clustered[['both_concat']][c(kd_list, 'cluster')],
-  label='ratio_sig_exon_or_intron_per_gene_concatenated_per_condition',
-  outdir_i=outdir)
 
 ```
 
@@ -641,19 +408,11 @@ subset_order_i <- lapply(subset_order, function(x) {
   unlist() %>%
   c('cluster')
 
-# if not all strains are represented, need to remove rows of 0s
-idx <- rowSums(clustered[['both_separate']][subset_order_i] %>% dplyr::select(-cluster)) > 0
-
-cat('\n\n## Ratio of significant exon and intron in genes, exons and introns in separate columns\n\n')
-plot_clust_hm(
-  clustered[['both_separate']][idx, subset_order_i],
-  label='ratio_sig_exon_or_intron_per_gene_separate_columns_DLDPh-SAC3D1-LENG8',
-  outdir_i=outdir)
-
+#
 cat('\n\n## Ratio of significant exon and intron in genes, exons and introns concatenated per condition\n\n')
 idx <- rowSums(clustered[['both_concat']][subset_order]) > 0
 
-plot_clust_hm(
+plot_clust_hm2(
   clustered[['both_concat']][idx, c(subset_order, 'cluster')],
   label='ratio_sig_exon_or_intron_per_gene_concatenated_per_condition_DLDPh-SAC3D1-LENG8',
   outdir_i=outdir)
@@ -661,89 +420,4 @@ plot_clust_hm(
 
 
 
-
-# Heatmaps with clustering of conditions (strains) and genes {.tabset}
-
-The following heatmaps were generated using the r-base package ``heatmap``, which clusters the rows (genes)
-and columns (conditions, here strains).
-
-
-
-```{r r_heatmap, results='asis', cache=TRUE, dependson='clustering'}
-## trying with base-r heatmap to get the dendrograms
-#cat('\n\n## Ratio of significant exon and intron in genes, exons and introns in separate columns\n\n')
-#fn <- paste0(outdir,
-#  '/Column-clustered_heatmap_ratio_sig_exon_or_intron_per_gene_separate_columns.pdf')
-## print in html
-#heatmap(clustered[['both_separate']] %>%
-#    dplyr::select(-cluster) %>%
-#    as.matrix(),
-#  labRow=FALSE)
-## save
-#pdf(fn)
-#heatmap(clustered[['both_separate']] %>%
-#    dplyr::select(-cluster) %>%
-#    as.matrix(),
-#  labRow=FALSE)
-#dev.off()
-#cat(paste0('\n\n- [', fn, '](', fn, ')\n\n'))
-#
-#cat('\n\n## Ratio of significant exon and intron in genes, exons and introns concatenated per condition\n\n')
-#fn <- paste0(outdir,
-#  '/Column-clustered_heatmap_ratio_sig_exon_or_intron_per_gene_concatenated_per_condition.pdf')
-#heatmap(clustered[['both_concat']] %>%
-#    dplyr::select(-cluster) %>%
-#    as.matrix(),
-#  labRow=FALSE)
-#pdf(fn)
-#heatmap(clustered[['both_concat']] %>%
-#    dplyr::select(-cluster) %>%
-#    as.matrix(),
-#  labRow=FALSE)
-#dev.off()
-#cat(paste0('\n\n- [', fn, '](', fn, ')\n\n'))
-```
-
-
-# DLDPh-SAC3D1-LENG8 Heatmaps with clustering of conditions (strains) and genes {.tabset}
-
-Note: only genes with significant intron or exon in the represented conditions are used in the heatmaps.
-
-
-```{r r_heatmap2, results='asis', cache=TRUE, dependson='clustering'}
-## trying with base-r heatmap to get the dendrograms
-#cat('\n\n## Ratio of significant exon and intron in genes, exons and introns in separate columns\n\n')
-#fn <- paste0(outdir,
-#  '/Column-clustered_heatmap_ratio_sig_exon_or_intron_per_gene_separate_columns_DLDPh-SAC3D1-LENG8.pdf')
-## if not all strains are represented, need to remove rows of 0s
-#idx <- rowSums(clustered[['both_separate']][subset_order_i] %>% dplyr::select(-cluster)) > 0
-#
-#heatmap(clustered[['both_separate']][idx, subset_order_i] %>%
-#    dplyr::select(-cluster) %>%
-#    as.matrix(),
-#  labRow=FALSE)
-## save
-#pdf(fn)
-#heatmap(clustered[['both_separate']][idx, subset_order_i] %>%
-#    dplyr::select(-cluster) %>%
-#    as.matrix(),
-#  labRow=FALSE)
-#dev.off()
-#cat(paste0('\n\n- [', fn, '](', fn, ')\n\n'))
-#
-#cat('\n\n## Ratio of significant exon and intron in genes, exons and introns concatenated per condition\n\n')
-#fn <- paste0(outdir,
-#  '/Column-clustered_heatmap_ratio_sig_exon_or_intron_per_gene_concatenated_per_condition_DLDPh-SAC3D1-LENG8.pdf')
-#idx <- rowSums(clustered[['both_concat']][subset_order]) > 0
-#
-#heatmap(clustered[['both_concat']][idx, subset_order] %>%
-#    as.matrix(),
-#  labRow=FALSE)
-#pdf(fn)
-#heatmap(clustered[['both_concat']][idx, subset_order] %>%
-#    as.matrix(),
-#  labRow=FALSE)
-#dev.off()
-#cat(paste0('\n\n- [', fn, '](', fn, ')\n\n'))
-```
 
