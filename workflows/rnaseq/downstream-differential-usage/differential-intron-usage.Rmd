@@ -274,7 +274,7 @@ for (kdstrain in config[['kdstrain']]) {
     'number_genes_with_significant_intronic_parts' = length(unique(res_list[[kdstrain]][sig_idx, 'groupID']))
     ) %>%
     as.data.frame
-  knitr::kable(intron_sig_table)
+  print(knitr::kable(intron_sig_table))
 }
 ```
 

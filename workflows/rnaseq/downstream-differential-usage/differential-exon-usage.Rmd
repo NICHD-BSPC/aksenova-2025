@@ -244,7 +244,7 @@ for (kdstrain in config[['kdstrain']]) {
     'number_genes_with_significant_exonic_parts' = length(unique(res_list[[kdstrain]][sig_idx, 'groupID']))
     ) %>%
     as.data.frame
-  knitr::kable(exon_sig_table)
+  print(knitr::kable(exon_sig_table))
 }
 ```
 
