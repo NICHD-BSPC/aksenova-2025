@@ -62,17 +62,6 @@ for (kd in kd_list) {
 # Overview
 
 Here we aggregate the DEXseq differential exon and intron usage analyses from all the strains.
-Individual results can be found there; these are the same ones linked in the individual strain html files:
-
-
-```{r input_overview, results='asis'}
-for (kd in kd_list) {
-  for (ft in features) {
-    cat(paste0('\n\n- ', kd, ' ', ft, 
-      ': [', config[[paste0('tsv_', ft)]][[kd]], '](', config[[paste0('tsv_', ft)]][[kd]], ')\n\n'))
-  }
-}
-```
 
 ```{r gtf, cache=TRUE, dependson='configs'}
 # Make txdb from gtf
