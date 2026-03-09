@@ -386,6 +386,78 @@ knitr::kable(summarize_res_list(res.list.gene))
 ```
 
 
+
+```{r selections_gene, cache=TRUE, dependson='attach'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#selections
+
+# Get the list of DE genes for each contrast, in order to compare contrast-to-contrast
+sel.list <- list()
+for (name in names(res.list.gene)){
+  res <- res.list.gene[[name]][['res']]
+
+  sel.list[[name]] <- list(
+    changed=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='changed'),],
+    up=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='up'),],
+    dn=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='dn'),]
+    )
+}
+
+# Keep track of our sel.list entries, here just using the last one
+sel.names <- names(sel.list[[name]])
+```
+
+```{r upsetplots_gene, results='asis', cache=TRUE, dependson='selections_gene'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#upsetplots
+
+plot.upset <- function(sel.list.key, label) {
+    mdcat("## UpSet plot: ", label)
+    ll <- lapply(sel.list, function (x) rownames(x[[sel.list.key]]))
+    ll <- ll[lapply(ll, length) > 0]
+    if (length(ll) > 1) {
+        print(upset(fromList(ll), order.by='freq', nsets=length(ll)))
+        outfile <- file.path(NUP, 'upset_plots', paste0(label, '_genes.tsv'))
+        lldf <- rownames.first.col(fromList.with.names(ll))
+
+        # add tx_len and intron nb, they don;t change between contrast, can use any
+        df1 <- as.data.frame(res.list.gene[[1]][['res']])[c('gene', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')]
+        names(df1) <- c('names', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')
+        lldf <- merge(as.data.frame(lldf), df1, by = c("names"), all.x = TRUE, all.y = FALSE)
+
+        write.table(lldf, file=outfile, sep='\t', row.names=FALSE)
+        mdcat('- [', outfile, ']', '(', outfile, ')')
+        pdf.file <- file.path(NUP, 'upset_plots', paste0(label, '_genes.pdf'))
+        dev.copy(pdf, file=pdf.file)
+        dev.off()
+        mdcat('- [', pdf.file, ']', '(', pdf.file, ')')
+
+    } else {
+        mdcat('not enough contrasts with upregulated genes')
+    }
+}
+
+if (length(res.list.gene) > 1){
+
+    dir.create(paste0(NUP, '/upset_plots'), showWarnings=FALSE)
+
+    mdcat("# Gene UpSet plots {.tabset}")
+    mdcat("Here we gather together all the interesting gene sets into an ",
+          "[UpSet plot](http://caleydo.org/tools/upset/). These plots show ",
+          "the combinatorial overlaps of genes found to be up or down ",
+          "across the different contrasts performed. It's much like a ",
+          "Venn diagram, but easier to interpret and can scale to many comparisons. ",
+          "A TSV file is linked under each plot. This file has rows for each ",
+          "gene and columns for each contrast. A `1` indicates that gene was found to be ",
+          "up/down/changed in that contrast. "
+    )
+
+    for (name in names(sel.list[[1]])){
+        print(plot.upset(name, name))
+    }
+}
+```
+
+
+
 # Performing Differential expression in degrons auxin vs. untreated
 
 
