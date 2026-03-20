@@ -1,0 +1,639 @@
+import sys
+import os
+import yaml
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(workflow.snakefile) + "/../..")
+from lib import utils
+
+
+configfile: "config/config.yaml"
+
+
+sampletable = utils.prepare_rnaseq_sampletable(config)
+is_paired = utils.detect_layout(sampletable) == "PE"
+n = ["1", "2"] if is_paired else ["1"]
+SAMPLES = sampletable.index
+REFERENCES = config.get("references", "references")
+sample_dir = "data/rnaseq_samples"
+
+
+wildcard_constraints:
+    n="[1,2]",
+    sample="|".join(SAMPLES),
+
+
+localrules:
+    symlinks,
+    symlink_targets,
+
+
+rule all:
+    input:
+        f"{REFERENCES}/annotation.mapping.tsv.gz",
+        # featurecounts for DEXseq
+        'data/rnaseq_aggregation/featurecounts_exons.txt',
+        'data/rnaseq_aggregation/featurecounts_introns.txt',
+        # kallisto
+        expand("data/rnaseq_samples/{sample}/{sample}.kallisto/abundance.h5",
+               sample=SAMPLES),
+        # bigwig
+        expand("data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.{strand}.bigwig",
+               sample=SAMPLES, strand=['pos', 'neg'])
+
+rule symlinks:
+    input:
+        lambda wc: (
+            sampletable.loc[wc.sample, ["orig_filename", "orig_filename_R2"]]
+            if is_paired
+            else sampletable.loc[wc.sample, ["orig_filename"]]
+        ),
+    output:
+        expand("data/rnaseq_samples/{{sample}}/{{sample}}_R{n}.fastq.gz", n=n),
+    threads: 1
+    resources:
+        mem="1g",
+        runtime="10m",
+    run:
+        assert len(output) == len(input), (input, output)
+        for src, linkname in zip(input, output):
+            utils.make_relative_symlink(src, linkname)
+
+
+rule fasta:
+    output:
+        f"{REFERENCES}/genome.fa.gz",
+    log:
+        f"{REFERENCES}/logs/genome.fa.gz.log",
+    resources:
+        mem_mb=4*1024,
+        runtime="2h",
+    params:
+        urls=config["genome"]["url"],
+        postprocess=config["genome"].get("postprocess", None),
+    run:
+        utils.download_and_postprocess(
+            urls=params.urls,
+            postprocess=params.postprocess,
+            outfile=output[0],
+            log=log,
+        )
+
+
+rule faidx:
+    input:
+        f"{REFERENCES}/genome.fa",
+    output:
+        f"{REFERENCES}/genome.fa.fai",
+    resources:
+        mem_mb=4*1024,
+        runtime="2h",
+    shell:
+        "samtools faidx {input}"
+
+
+rule annotation:
+    output:
+        f"{REFERENCES}/annotation.gtf.gz",
+    log:
+        f"{REFERENCES}/logs/annotation.gtf.gz.log",
+    resources:
+        mem="4g",
+        runtime="2h",
+    params:
+        urls=config["annotation"]["url"],
+        postprocess=config["annotation"].get("postprocess", None),
+    run:
+        utils.download_and_postprocess(
+            urls=params.urls,
+            postprocess=params.postprocess,
+            outfile=output[0],
+            log=log,
+        )
+
+
+rule prep_flattenedAnnotation:
+    """
+    Prepare GFF3 of flattenedAnnotation, with flattened exons only,
+    or introns only for featurecounts then DEXseq
+    """
+    input:
+        gtf=f"{REFERENCES}/annotation.gtf.gz",
+    output:
+        intron=f"{REFERENCES}/flattenedAnnotation_introns.gff3",
+        exon=f"{REFERENCES}/flattenedAnnotation_exons.gff3",
+    resources:
+        mem="12g",
+        runtime="2h",
+    log:
+        'logs/prep_flattenedAnnotation.log'
+    script:
+        'prep_flattenedAnnotation.R'
+
+
+
+rule unzip:
+    input:
+        f"{REFERENCES}/{{prefix}}.gz",
+    output:
+        f"{REFERENCES}/{{prefix}}",
+    resources:
+        mem="4g",
+        runtime="2h",
+    shell:
+        "gunzip -c {input} > {output}"
+
+
+
+
+rule hisat2_index:
+    """
+    Build HISAT2 index
+    """
+    input:
+        f"{REFERENCES}/genome.fa",
+    output:
+        f"{REFERENCES}/hisat2/Genome.1.ht2",
+    log:
+        f"{REFERENCES}/logs/hisat2.log",
+    threads: 8
+    resources:
+        mem="64g",
+        runtime="8h",
+    run:
+        prefix = re.sub(r'.\d+.ht2$', '', output[0])
+        shell(
+            'hisat2-build '
+            '{input} '
+            '{prefix} '
+            '&> {log}')
+
+
+rule transcriptome_fasta:
+    input:
+        fasta=f"{REFERENCES}/genome.fa",
+        gtf=f"{REFERENCES}/annotation.gtf",
+        fai=f"{REFERENCES}/genome.fa.fai",
+    output:
+        fa=f"{REFERENCES}/transcriptome.fa",
+        gz=f"{REFERENCES}/transcriptome.fa.gz",
+    log:
+        f"{REFERENCES}/transcriptome.log",
+    resources:
+        mem="4g",
+        runtime="2h",
+    shell:
+        "gffread {input.gtf} -w {output.fa} -g {input.fasta} &> {log} "
+        "&& gzip -c {output.fa} > {output.gz} "
+
+
+rule kallisto_index:
+    "Build kallisto index"
+    input:
+        fasta=f"{REFERENCES}/transcriptome.fa.gz",
+    output:
+        index=f"{REFERENCES}/transcriptome/kallisto/transcripts.idx"
+    log:
+        f"{REFERENCES}/logs/salmon.log",
+    resources:
+        mem="32g",
+        runtime="2h",
+    shell:
+        'kallisto index '
+        '--index {output.index} '
+        '{input.fasta} '
+        '&> {log}'
+
+
+
+
+rule mappings:
+    input:
+        gtf=f"{REFERENCES}/annotation.gtf.gz",
+    output:
+        f"{REFERENCES}/annotation.mapping.tsv.gz",
+    resources:
+        mem="24g",
+        runtime="2h",
+    run:
+        tsv = output[0].replace(".gz", "")
+        mappings_args = dict(
+            exclude_featuretypes=None,
+            include_featuretypes=None,
+            include_attributes=None,
+        )
+        mappings_args.update(config["annotation"].get("mappings", {}))
+        utils.mappings_tsv(input.gtf, tsv, **mappings_args)
+        shell("gzip {tsv}")
+
+
+rule symlink_targets:
+    input:
+        expand(
+            "data/rnaseq_samples/{sample}/{sample}_R{n}.fastq.gz", sample=SAMPLES, n=n
+        ),
+
+
+rule cutadapt:
+    input:
+        fastq=expand("data/rnaseq_samples/{{sample}}/{{sample}}_R{n}.fastq.gz", n=n),
+    output:
+        fastq=expand(
+            "data/rnaseq_samples/{{sample}}/{{sample}}_R{n}.cutadapt.fastq.gz", n=n
+        ),
+    log:
+        "data/rnaseq_samples/{sample}/{sample}_cutadapt.fastq.gz.log",
+    threads: 6
+    resources:
+        mem="2g",
+        runtime="2h",
+    run:
+        if is_paired:
+            shell(
+                "cutadapt "
+                "-o {output[0]} "
+                "-p {output[1]} "
+                "-j {threads} "
+                "--nextseq-trim 20 "
+                "--overlap 6 "
+                "--minimum-length 25 "
+                "-a AGATCGGAAGAGCACACGTCTGAACTCCAGTCA "
+                "-A AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT "
+                "{input.fastq[0]} "
+                "{input.fastq[1]} "
+                "&> {log}"
+            )
+        else:
+            shell(
+                "cutadapt "
+                "-o {output[0]} "
+                "-j {threads} "
+                "--nextseq-trim 20 "
+                "--overlap 6 "
+                "--minimum-length 25 "
+                "-a AGATCGGAAGAGCACACGTCTGAACTCCAGTCA "
+                "{input.fastq[0]} "
+                "&> {log}"
+            )
+
+
+
+
+rule hisat2:
+    """
+    Map reads with HISAT2
+    """
+    input:
+        fastq=rules.cutadapt.output,
+        index=rules.hisat2_index.output
+    output:
+        bam=temporary("data/rnaseq_samples/{sample}/{sample}.cutadapt.bam")
+    log:
+        "data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.log",
+    threads: 16
+    resources:
+        mem="64g",
+        runtime="8h",
+        disk="80g",
+    run:
+        prefix = re.sub(r'.\d+.ht2$', '', input.index[0])
+        sam = output.bam.replace('.bam', '.sam')
+
+        if is_paired:
+            assert len(input.fastq) == 2
+            fastqs = '-1 {0} -2 {1} '.format(*input.fastq)
+        else:
+            assert len(input.fastq) == 1
+            fastqs = '-U {0} '.format(input.fastq)
+
+        shell(
+            "hisat2 "
+            "-x {prefix} "
+            "{fastqs} "
+            '--no-unal '
+            "--threads {threads} "
+            "-S {sam} "
+            "> {log} 2>&1"
+        )
+
+        shell(
+            "samtools view -Sb {sam} "
+            "| samtools sort - -o {output.bam} -O BAM "
+            "&& rm {sam}"
+        )
+
+
+
+
+rule bam_index:
+    input:
+        bam="{prefix}.bam",
+    output:
+        bai="{prefix}.bam.bai",
+    threads: 1
+    resources:
+        mem="2g",
+        runtime="2h",
+    shell:
+        "samtools index {input} {output}"
+
+
+rule markduplicates:
+    input:
+        bam="data/rnaseq_samples/{sample}/{sample}.cutadapt.bam",
+    output:
+        bam="data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam",
+        metrics="data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.metrics",
+    log:
+        "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.bam.log",
+    threads: 1
+    resources:
+        mem="32g",
+        runtime="2h",
+        disk="100g",
+    params:
+        # java_args='-Xmx2g'  # [enable for test]
+        java_args="-Xmx20g",  # [disable for test]
+    shell:
+        "picard "
+        "{params.java_args} "
+        "MarkDuplicates "
+        "INPUT={input.bam} "
+        "OUTPUT={output.bam} "
+        "METRICS_FILE={output.metrics} "
+        "VALIDATION_STRINGENCY=LENIENT "
+        "&> {log}"
+
+
+rule namesorted_bam:
+    input:
+        bam=rules.markduplicates.output.bam,
+    output:
+        temporary(
+            "data/rnaseq_samples/{sample}/{sample}.cutadapt.markdups.namesort.bam"
+        ),
+    threads: 1
+    resources:
+        mem="16g",
+        runtime="2h",
+    shell:
+        "samtools sort -n -o {output} {input}"
+
+
+
+
+rule featurecounts_exons:
+    """
+    Count reads in annotations with featureCounts from the subread package,
+    but on exons. This will be used for differential exon usage analysis
+    """
+    input:
+        annotation=f"{REFERENCES}/flattenedAnnotation_exons.gff3",
+        bam=expand(
+            (
+                rules.namesorted_bam.output
+                if is_paired
+                else rules.markduplicates.output.bam
+            ),
+            sample=SAMPLES,
+        ),
+    output:
+        counts='data/rnaseq_aggregation/featurecounts_exons.txt'
+    log:
+        'data/rnaseq_aggregation/featurecounts_exons.txt.log'
+    threads: 8
+    resources:
+        mem="16g",
+        runtime="2h"
+    run:
+        # NOTE: By default, we use -p for paired-end
+        p_arg = ''
+        if is_paired:
+            p_arg = '-p --countReadPairs '
+
+        strand_arg={
+            "unstranded": "-s0 ",
+            "fr-firststrand": "-s2 ",
+            "fr-secondstrand": "-s1 ",
+        }[config["stranded"]],
+
+        shell(
+            'featureCounts '
+            '{strand_arg} '
+            '{p_arg} '
+            '-O ' # count reads overlapping 2+ regions
+            '-f -t sequence_feature ' #count reads at level of feature = exons
+            '-T {threads} '
+            '-a {input.annotation} '
+            '-o {output.counts} '
+            '{input.bam} '
+            '&> {log}'
+        )
+
+
+rule featurecounts_introns:
+    """
+    Count reads in annotations with featureCounts from the subread package,
+    but on introns. This will be used for differential intron usage analysis
+    """
+    input:
+        annotation=f"{REFERENCES}/flattenedAnnotation_introns.gff3",
+        bam=expand(
+            (
+                rules.namesorted_bam.output
+                if is_paired
+                else rules.markduplicates.output.bam
+            ),
+            sample=SAMPLES,
+        ),
+    output:
+        counts='data/rnaseq_aggregation/featurecounts_introns.txt'
+    log:
+        'data/rnaseq_aggregation/featurecounts_introns.txt.log'
+    threads: 8
+    resources:
+        mem="16g",
+        runtime="2h"
+    run:
+        # NOTE: By default, we use -p for paired-end
+        p_arg = ''
+        if is_paired:
+            p_arg = '-p --countReadPairs '
+
+        strand_arg={
+            "unstranded": "-s0 ",
+            "fr-firststrand": "-s2 ",
+            "fr-secondstrand": "-s1 ",
+        }[config["stranded"]],
+
+        shell(
+            'featureCounts '
+            '{strand_arg} '
+            '{p_arg} '
+            '-O ' # count reads overlapping 2+ regions
+            '-f -t sequence_feature ' #count reads at level of feature = exons
+            '-T {threads} '
+            '-a {input.annotation} '
+            '-o {output.counts} '
+            '{input.bam} '
+            '&> {log}'
+        )
+
+
+
+
+rule kallisto:
+    """
+    Quantify reads coming from transcripts with Kallisto
+    """
+    input:
+        fastq=rules.cutadapt.output,
+        index=f"{REFERENCES}/transcriptome/kallisto/transcripts.idx",
+    output:
+        "data/rnaseq_samples/{sample}/{sample}.kallisto/abundance.h5",
+    params:
+        index_dir=f"{REFERENCES}/transcriptome/kallisto",
+        outdir="data/rnaseq_samples/{sample}/{sample}.kallisto"
+    log:
+        "data/rnaseq_samples/{sample}/{sample}.kallisto/abundance.log",
+    threads: 6
+    resources:
+        mem="32g",
+        runtime="2h",
+    run:
+        if is_paired:
+            se_args = ''
+            assert len(input.fastq) == 2
+        else:
+            # For single-end, add the experimentally-determined fragment length
+            # and standard deviation here
+            se_args = '--single --fragment-length 300 --sd 20 '
+            assert len(input.fastq) == 1
+
+        strand_arg={
+            "unstranded": "",
+            "fr-firststrand": "--rf-stranded ",
+            "fr-secondstrand": "--fr-stranded ",
+        }[config["stranded"]],
+
+        shell(
+            'kallisto quant '
+            '--index {input.index} '
+            '--output-dir {params.outdir} '
+            '--threads {threads} '
+            '--bootstrap-samples 100 '
+            '--bias '
+            '--threads {threads} '
+            '{se_args} '
+            '{strand_arg} '
+            '{input.fastq} '
+            '&> {log}'
+        )
+
+
+
+rule bigwig_neg:
+    input:
+        bam=rules.markduplicates.output.bam,
+        bai=rules.markduplicates.output.bam + ".bai",
+    output:
+        "data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.neg.bigwig",
+    threads: 8
+    resources:
+        mem="16g",
+        runtime="2h",
+    log:
+        "data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.neg.bigwig.log",
+    params:
+        strand_arg={
+            "unstranded": "",
+            "fr-firststrand": "--filterRNAstrand reverse ",
+            "fr-secondstrand": "--filterRNAstrand forward ",
+        }[config["stranded"]],
+    run:
+        shell(
+            "bamCoverage "
+            "--bam {input.bam} "
+            "-o {output} "
+            "-p {threads} "
+            "{params.strand_arg} "
+            "--minMappingQuality 20 "
+            "--smoothLength 10 "
+            "--normalizeUsing BPM "  # [disable for test]
+            "&> {log}"
+        )
+
+
+rule bigwig_pos:
+    input:
+        bam=rules.markduplicates.output.bam,
+        bai=rules.markduplicates.output.bam + ".bai",
+    output:
+        "data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.pos.bigwig",
+    threads: 8
+    resources:
+        mem="16g",
+        runtime="2h",
+    log:
+        "data/rnaseq_samples/{sample}/{sample}.cutadapt.bam.pos.bigwig.log",
+    params:
+        strand_arg={
+            "unstranded": "",
+            "fr-firststrand": "--filterRNAstrand forward ",
+            "fr-secondstrand": "--filterRNAstrand reverse ",
+        }[config["stranded"]],
+    run:
+        shell(
+            "bamCoverage "
+            "--bam {input.bam} "
+            "-o {output} "
+            "-p {threads} "
+            "--minMappingQuality 20 "
+            "--smoothLength 10 "
+            "--normalizeUsing BPM "  # [disable for test]
+            "{params.strand_arg} "
+            "&> {log}"
+        )
+
+
+
+if utils.detect_sra(sampletable):
+    sampletable["orig_filename"] = expand(
+        "original_data/sra_samples/{sample}/{sample}_R{n}.fastq.gz", sample=SAMPLES, n=1
+    )
+
+    if is_paired:
+        sampletable["orig_filename_R2"] = expand(
+            "original_data/sra_samples/{sample}/{sample}_R{n}.fastq.gz",
+            sample=SAMPLES,
+            n=2,
+        )
+
+    rule fastq_dump:
+        output:
+            fastq=expand(
+                "original_data/sra_samples/{sample}/{sample}_R{n}.fastq.gz",
+                n=n,
+                allow_missing=True,
+            ),
+        log:
+            "original_data/sra_samples/{sample}/{sample}.fastq.gz.log",
+        params:
+            # extra="-X 100000",  # [enable for test]
+            is_paired=is_paired,
+        resources:
+            mem="1g",
+            disk="1g",
+            runtime="2h",
+        run:
+            srr = sampletable.loc[wildcards.sample, "Run"]
+            extra = params.get("extra", "")
+            if is_paired:
+                shell("fastq-dump {srr} --gzip --split-files {extra} &> {log}")
+                shell("mv {srr}_1.fastq.gz {output[0]}")
+                shell("mv {srr}_2.fastq.gz {output[1]}")
+            else:
+                shell(
+                    "fastq-dump {srr} -Z {extra} 2> {log} | gzip -c > {output[0]}.tmp"
+                )
+                shell("mv {output[0]}.tmp {output[0]}")

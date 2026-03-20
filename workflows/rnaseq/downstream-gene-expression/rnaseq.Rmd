@@ -1,0 +1,936 @@
+---
+output:
+    html_document:
+        code_folding: hide
+        toc: true
+        toc_float: true
+        toc_depth: 3
+---
+
+```{r, include=FALSE}
+# Each named chunk has a corresponding entry at:
+#
+#   https://lcdb.github.io/lcdb-wf/rnaseq-rmarkdown-docs.html
+```
+
+```{r global_options, include=FALSE}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#global_options
+knitr::opts_chunk$set(
+    warning=FALSE,
+    message=FALSE,
+    cache.lazy = FALSE,
+    cache.extra_file_dep_1=file.info('config/sampletable.tsv')$mtime
+)
+```
+
+```{r subchunk}
+# Using subchunkify to dynamically create chunks
+subchunkify <- function(g, name, fig_height=6, fig_width=6) {
+  g_deparsed <- paste0(deparse(function() {g}), collapse = '')
+  sub_chunk <- paste0("`","``{r subchunk_", name, ", fig.height=", fig_height,
+                      ", fig.width=", fig_width, " , echo=FALSE}",
+                      "\n(", g_deparsed, ")()", "\n`", "``")
+  cat(knitr::knit(text = knitr::knit_expand(text = sub_chunk), quiet = TRUE))
+}
+```
+
+```{r setup}
+NUPS <- c('WT', 'KD')
+for (NUP in NUPS) {
+    dir.create(NUP, showWarnings=FALSE)
+    dir.create(paste0(NUP, '/figures'))
+}
+```
+
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(AnnotationHub)
+library(BiocParallel)
+library(clusterProfiler)
+library(cowplot)
+library(DESeq2)
+library(DT)
+library(genefilter)
+library(GenomicFeatures)
+library(ggplot2)
+library(gridExtra)
+library(plotly)
+library(readr)
+library(reshape)
+library(tibble)
+library(tximport)
+library(UpSetR)
+library(AnnotationDbi)
+library(mclust)
+library(RColorBrewer)
+
+# Installation of bioconductor-bsgenome.hsapiens.ucsc.hg38 fails with conda
+# Check if BiocManager is installed, if not, install it from CRAN
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+    install.packages("BiocManager")
+}
+
+# Check if bioconductor-bsgenome.hsapiens.ucsc.hg38 is installed; if not, install it using BiocManager
+# bioconductor v3.16 has the BSgenome.Hsapiens.UCSC.hg38 v1.4.5
+if (!requireNamespace('BSgenome.Hsapiens.UCSC.hg38', quietly = TRUE)) {
+    BiocManager::install('BSgenome.Hsapiens.UCSC.hg38', version = "3.16")
+}
+```
+
+
+```{r load_helpers}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#load_helpers
+
+devtools::document('../../../lib/lcdbwf')
+devtools::load_all('../../../lib/lcdbwf')
+```
+
+```{r annotationhub_setup}
+config <- lcdbwf:::load_config('config.yaml')
+
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#annotationhub_setup
+orgdb <- get_orgdb(config)
+```
+
+# Collecting metadata on transcripts from annotation
+
+The annotation used for this analysis, and stored in ../references/annotation.gtf is
+parsed to extract metadata information on transcripts and genes such as transcript
+lenght, number of exon per gene, GC content.
+
+
+```{r txdb_setup}
+# make txdb from the GTF used for quantification, in case the txdb from OrgDB does
+# not match exaclty the annotation used
+gtffn <- '../references/annotation.gtf'
+txdb <-  makeTxDbFromGFF(file=gtffn,
+            dataSource="human_gencode-v28",
+            organism=config$annotation$genus_species,
+            dbxrefTag='gene_type')
+```
+
+```{r txmeta, cache=TRUE}
+# collect information on transcripts, for later plotting
+
+# transcript_lenth and intron number
+# The length of a processed transcript is just the sum of the lengths of its exons.
+tx_length <- transcriptLengths(txdb)
+tx_length['intron_nb'] <- tx_length['nexon'] -1
+tx_length['transcript_id'] <- tx_length['tx_name']
+
+# gene_type, gene name, chrom
+gr <- rtracklayer::import(gtffn)
+gr.df=as.data.frame(gr)
+tx.meta <- gr.df %>%
+    select(transcript_id, gene_name, gene_id, gene_type, seqnames) %>%
+    distinct(transcript_id, .keep_all=T) %>%
+    drop_na(transcript_id) 
+
+# merge intron_nb and gene_type
+tx.meta <- merge(tx.meta, tx_length, by=c('transcript_id', 'gene_id'))
+
+strip.dotted.version <- config[['main']][['strip_dotted_version']]
+
+stripdot <- function(x) {
+    x <- strsplit(x, '.', fixed=TRUE)[[1]]
+    if (grepl('_', x[2])) {
+        s <- paste(x[1], x[2], sep='.')
+    } else {
+        s <- x[1]
+    }
+    return(s)
+}
+
+if (strip.dotted.version){
+    for (cols in c('transcript_id', 'gene_id')){
+        tx.meta[[cols]] <- sapply(tx.meta[[cols]],
+                            function (x) {stripdot(x)})
+    }
+}
+rownames(tx.meta) <- tx.meta[['transcript_id']]
+
+# number of exons per gene; note: reduce to get non overlapping exons only
+# without reduce, gives the number of exons with alternative splicing
+exons.list.per.gene <- GenomicRanges::reduce(exonsBy(txdb,by="gene"))
+exon.nb.per.gene <- as.data.frame(sapply(exons.list.per.gene, function (x) {length(x)}))
+names(exon.nb.per.gene) <- c('exon_nb')
+exon.nb.per.gene['intron_nb'] <- exon.nb.per.gene['exon_nb'] -1
+# reduce all the exons to a set of non overlapping exons, calculate their lengths (widths) and sum then
+exonic.gene.sizes <- as.data.frame(sum(width(GenomicRanges::reduce(exons.list.per.gene))))
+names(exonic.gene.sizes) <- c('exonic.gene.size')
+if (strip.dotted.version){
+        rownames(exon.nb.per.gene) <- sapply(rownames(exon.nb.per.gene),
+                            function (x) {stripdot(x)})
+        rownames(exonic.gene.sizes) <- sapply(rownames(exonic.gene.sizes),
+                            function (x) {stripdot(x)})
+}
+```
+
+```{r gccontent, eval=TRUE}
+# determine GC content
+library(BSgenome.Hsapiens.UCSC.hg38)
+# transcripts
+transcripts <- exonsBy(txdb, by="tx", use.names=TRUE)
+genome <- BSgenome.Hsapiens.UCSC.hg38
+tx_seqs <- extractTranscriptSeqs(genome, transcripts)
+freqs <- alphabetFrequency(tx_seqs)
+gc <- data.frame(names = names(tx_seqs),
+                 GCcontent = (freqs[,'C'] + freqs[,'G'])/rowSums(freqs))
+if (strip.dotted.version) {
+    gc[['names']] <- sapply(gc[['names']],
+                            function (x) {stripdot(x)})
+}
+rownames(gc) <- gc[['names']]
+
+# genes
+cds <- cdsBy(txdb, by="gene")
+cds_seqs <- extractTranscriptSeqs(genome, cds)
+freqs <- alphabetFrequency(cds_seqs)
+gc_genes <- data.frame(names = names(cds_seqs),
+                 GCcontent = (freqs[,'C'] + freqs[,'G'])/rowSums(freqs))
+if (strip.dotted.version) {
+    gc_genes[['names']] <- sapply(gc_genes[['names']],
+                            function (x) {stripdot(x)})
+}
+rownames(gc_genes) <- gc_genes[['names']]
+```
+
+# Identifying genes that respond to auxin in Wild-Type genetic background
+
+To later identify the genes that are differentially expressed in degrons vs. WT under auxin condition,
+we first identify the genes that are differentially expressed in WT after auxin treatment vs. untreated.
+Those auxin genes will be filtered out from the degron DE genes to refine the list of potential targets.
+
+
+```{r coldata_setup, cache=TRUE}
+NUP <- NUPS[[1]]
+
+# We want to process in paralel the 4 batches of WT (2x 2021 samples, 2024 samples with same conditions and
+# DMSO 2024 samples
+
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#coldata_setup
+exclude.for.printing <- c('samplename', 'genotype', 'featurecounts.path', 'kallisto.path', 'orig_filename', 'orig_filename_R2', 'technical_replicate')
+factor.columns <- c('group')
+
+kallisto.path.func <- function (x, wf) file.path('..', 'data', 'rnaseq_samples', x, paste0(x, '.kallisto'), 'abundance.h5')
+
+# setup the different batches
+colData <- list(
+    'RCC_2021' = read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genotype == 'rcc'),
+    'original_2021' =  read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genotype == 'original'),
+    'DLD_2024' =  read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genotype == 'DLD-1'),
+    'DLDPh_2024' =  read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genotype == 'DLDPh')
+    )
+
+for (nm in names(colData)) {
+    colData[[nm]]$kallisto.path <- sapply(
+        colData[[nm]]$samplename, kallisto.path.func)
+
+    for (col in factor.columns){
+        colData[[nm]][[col]] <- as.factor(colData[[nm]][[col]])
+    }
+
+    rownames(colData[[nm]]) <- colData[[nm]][,1]
+}
+```
+
+## Experiment overview {.tabset}
+
+Here is the sample table with metadata for the WT samples used for this analysis:
+
+```{r, results='asis'}
+for (nm in names(colData)) {
+    mdcat('### ', nm)
+    print(knitr::kable(
+        colData[[nm]][, colnames(colData[[nm]])[!colnames(colData[[nm]]) %in% exclude.for.printing]]
+    ))
+}
+```
+
+## Gene Differential expression auxin vs. untreated {.tabset}
+
+
+```{r txigene, eval=TRUE, cache=TRUE, dependson='txmeta'}
+# aggregate the transcripts into genes
+tx2gene <- tibble(TXNAME = tx.meta[['tx_name']], GENEID = tx.meta[['gene_id']])
+txigene <- list()
+for (nm in names(colData)) {
+    txigene[[nm]] <- tximport(colData[[nm]][, 'kallisto.path'], type='kallisto', tx2gene = tx2gene)
+}
+```
+
+```{r ddsgene, cache=TRUE, eval=TRUE, dependson='coldata_setup'}
+dds.gene <- list()
+vsd.gene <- list()
+for (nm in names(colData)) {
+    dds.gene[[nm]] <- DESeqDataSetFromTximport(
+        txigene[[nm]], colData=colData[[nm]][, -grepl('path', colnames(colData[[nm]])), drop=FALSE],
+        design=~group
+    )
+    if ('biological_replicate' %in% names(colData[[nm]])) {
+        dds.gene[[nm]] <- collapseReplicates2(dds.gene[[nm]], dds.gene[[nm]]$biological_replicate)
+    }
+
+    vsd.gene[[nm]] <- varianceStabilizingTransformation(dds.gene[[nm]], blind=TRUE)
+}
+```
+
+```{r parallel_config}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#parallel_config
+
+parallel <- FALSE
+```
+
+```{r dds_list, cache=TRUE, dependson=c('txigene', 'ddsgene')}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#dds_list
+
+# We already calculated the dds above, with design=~group, so can use them again
+dds.list.gene <- list()
+
+for (nm in names(colData)) {
+    dds.list.gene[[paste0(nm, '_gene')]] <- DESeq(dds.gene[[nm]])
+}
+
+if (strip.dotted.version){
+    dds.list.gene <- lapply(dds.list.gene, lcdbwf:::strip_dotted_version_from_dds)
+  }
+```
+
+
+```{r results_gene, cache=TRUE, dependson='dds_list'}
+res.list.gene <- list()
+
+res.list.gene[['RCC_2021_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['RCC_2021_gene']], contrast=c('group', 'rcc_auxin_8h', 'rcc_untreated'), type='normal'),
+    dds='RCC_2021_gene',
+    label='RCC 2021 auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['original_2021_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['original_2021_gene']], contrast=c('group', 'original_aux', 'original_control'), type='normal'),
+    dds='original_2021_gene',
+    label='original 2021 auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['DLD_2024_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLD_2024_gene']], contrast=c('group', 'DLD_aux', 'DLD_control'), type='normal'),
+    dds='DLD_2024_gene',
+    label='DLD 2024 auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['DLDPh_2024_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLDPh_2024_gene']], contrast=c('group', 'DLDPh_aux', 'DLDPh_control'), type='normal'),
+    dds='DLDPh_2024_gene',
+    label='DLDPh 2024 auxin vs. control, aggregated to genes'
+)
+```
+
+```{r attach, cache=TRUE, dependson='results_gene'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#attach
+keytype <- 'ENSEMBL'
+columns <- c('SYMBOL', 'UNIPROT', 'ALIAS')
+
+res.list.gene <- attach_extra(
+        res.list.gene,
+        config)
+
+gene.meta <- tx.meta %>%
+    distinct(gene_id, .keep_all=TRUE)
+rownames(gene.meta) <- gene.meta[['gene_id']]
+gene.meta['intron_nb'] <- exon.nb.per.gene[rownames(gene.meta),'intron_nb']
+gene.meta['exonic.gene.sizes'] <- exonic.gene.sizes[rownames(gene.meta),]
+gene.meta['GCcontent'] <- gc_genes[rownames(gene.meta),'GCcontent']
+
+for (name in names(res.list.gene)){
+    for (cols in c('seqnames', 'gene_type', 'intron_nb', 'exonic.gene.sizes',
+                   'GCcontent')){
+        res.list.gene[[name]][['res']][cols] <- gene.meta[rownames(res.list.gene[[name]][['res']]), cols]
+    }
+}
+```
+
+
+```{r}
+# NOTE: significance level---------------------------------------------------
+alpha <- 0.1
+lfc.thresh <- 0
+```
+
+
+Transcript counts were calculated using [Kallisto](https://pachterlab.github.io/kallisto) and
+aggregated to genes using DESeq2.
+
+The contrasts match the contrasts used for the Transcript Differential expression above.
+
+
+Here is a table summarizing the comparisons. See the [Background and
+help](#Help) section for details.
+
+Upset plots were generated on all significant genes. These genes are the auxin genes that will be filtered
+out later from degron DEG analysis.
+
+
+```{r, results='asis'}
+dds_list <- dds.list.gene
+knitr::kable(summarize_res_list(res.list.gene))
+```
+
+
+
+```{r selections_gene, cache=TRUE, dependson='attach'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#selections
+
+# Get the list of DE genes for each contrast, in order to compare contrast-to-contrast
+sel.list <- list()
+for (name in names(res.list.gene)){
+  res <- res.list.gene[[name]][['res']]
+
+  sel.list[[name]] <- list(
+    changed=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='changed'),],
+    up=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='up'),],
+    dn=res[get_sig(res, alpha=alpha, lfc_thresh=lfc.thresh, direction='dn'),]
+    )
+}
+
+# Keep track of our sel.list entries, here just using the last one
+sel.names <- names(sel.list[[name]])
+```
+
+```{r upsetplots_gene, results='asis', cache=TRUE, dependson='selections_gene'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#upsetplots
+
+plot.upset <- function(sel.list.key, label) {
+    mdcat("## UpSet plot: ", label)
+    ll <- lapply(sel.list, function (x) rownames(x[[sel.list.key]]))
+    ll <- ll[lapply(ll, length) > 0]
+    if (length(ll) > 1) {
+        print(upset(fromList(ll), order.by='freq', nsets=length(ll)))
+        outfile <- file.path(NUP, 'upset_plots', paste0(label, '_genes.tsv'))
+        lldf <- rownames.first.col(fromList.with.names(ll))
+
+        # add tx_len and intron nb, they don;t change between contrast, can use any
+        df1 <- as.data.frame(res.list.gene[[1]][['res']])[c('gene', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')]
+        names(df1) <- c('names', 'exonic.gene.sizes', 'intron_nb', 'GCcontent')
+        lldf <- merge(as.data.frame(lldf), df1, by = c("names"), all.x = TRUE, all.y = FALSE)
+
+        write.table(lldf, file=outfile, sep='\t', row.names=FALSE)
+        mdcat('- [', outfile, ']', '(', outfile, ')')
+        pdf.file <- file.path(NUP, 'upset_plots', paste0(label, '_genes.pdf'))
+        dev.copy(pdf, file=pdf.file)
+        dev.off()
+        mdcat('- [', pdf.file, ']', '(', pdf.file, ')')
+
+    } else {
+        mdcat('not enough contrasts with upregulated genes')
+    }
+}
+
+if (length(res.list.gene) > 1){
+
+    dir.create(paste0(NUP, '/upset_plots'), showWarnings=FALSE)
+
+    mdcat("# Gene UpSet plots {.tabset}")
+    mdcat("Here we gather together all the interesting gene sets into an ",
+          "[UpSet plot](http://caleydo.org/tools/upset/). These plots show ",
+          "the combinatorial overlaps of genes found to be up or down ",
+          "across the different contrasts performed. It's much like a ",
+          "Venn diagram, but easier to interpret and can scale to many comparisons. ",
+          "A TSV file is linked under each plot. This file has rows for each ",
+          "gene and columns for each contrast. A `1` indicates that gene was found to be ",
+          "up/down/changed in that contrast. "
+    )
+
+    for (name in names(sel.list[[1]])){
+        print(plot.upset(name, name))
+    }
+}
+```
+
+
+
+# Performing Differential expression in degrons auxin vs. untreated
+
+
+```{r coldata_setup_KD, cache=TRUE}
+# We want to process in paralel the 4 batches of WT (2x 2021 samples, 2024 samples with same conditions and
+# DMSO 2024 samples
+
+NUP <- NUPS[[2]]
+
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#coldata_setup
+
+# setup the different batches
+
+colData <- list(
+    'original_2021' =  read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genetic_background == 'CETN2_ENY2_PCID2_GANP_TPR'),
+    'DLD_2024' =  read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genetic_background == 'DLD-CETN2_3-PCID2'),
+    'DLDPh_2024' =  read.table('../config/sampletable.tsv',
+        sep='\t', header=TRUE, stringsAsFactors=FALSE) %>%
+        filter(genetic_background == 'DLDPh-LENG8-SAC3D1')
+    )
+
+for (nm in names(colData)) {
+    colData[[nm]]$kallisto.path <- sapply(
+        colData[[nm]]$samplename, kallisto.path.func, wf=sample.table.workflows[[nm]])
+
+    for (col in factor.columns){
+        colData[[nm]][[col]] <- as.factor(colData[[nm]][[col]])
+    }
+
+    rownames(colData[[nm]]) <- colData[[nm]][,1]
+}
+```
+
+## Experiment overview {.tabset}
+
+Here is the sample table with metadata used for this analysis:
+
+```{r sptable_KD, results='asis'}
+for (nm in names(colData)) {
+    mdcat('### ', nm)
+    print(knitr::kable(colData[[nm]][, colnames(colData[[nm]])[!colnames(colData[[nm]]) %in% exclude.for.printing]]))
+}
+```
+
+```{r kallisto_KD, eval=TRUE, cache=TRUE, dependson='coldata_setup_KD'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#salmon
+txi <- lapply(colData, function(x) {
+              tximport(x[, 'kallisto.path'],
+                type='kallisto', txOut=TRUE) })
+
+```
+
+
+```{r txigene_KD, eval=TRUE, cache=TRUE, dependson=c('txmeta', 'coldata_setup_KD')}
+# aggregate the transcripts into genes, need to separate the batches as in chunk kallisto
+tx2gene <- tibble(TXNAME = tx.meta[['tx_name']], GENEID = tx.meta[['gene_id']])
+txigene <- list()
+for (nm in names(colData)) {
+    txigene[[nm]] <- tximport(colData[[nm]][, 'kallisto.path'], type='kallisto', tx2gene = tx2gene)
+}
+```
+
+```{r ddsgene_KD, cache=TRUE, eval=TRUE, dependson=c('txigene_KD', 'coldata_setup_KD')}
+dds.gene <- list()
+vsd.gene <- list()
+for (nm in names(colData)) {
+    dds.gene[[nm]] <- DESeqDataSetFromTximport(
+        txigene[[nm]], colData=colData[[nm]][, -grepl('path', colnames(colData[[nm]])), drop=FALSE],
+        design=~group
+    )
+    if ('biological_replicate' %in% names(colData[[nm]])) {
+        dds.gene[[nm]] <- collapseReplicates2(dds.gene[[nm]], dds.gene[[nm]]$biological_replicate)
+    }
+
+    vsd.gene[[nm]] <- varianceStabilizingTransformation(dds.gene[[nm]], blind=TRUE)
+}
+```
+
+
+
+```{r dds_list_KD, cache=TRUE, dependson=c('txigene_KD', 'ddsgene_KD')}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#dds_list
+
+# We already calculated the dds above, with design=~group, so can use them again
+dds.list.gene <- list()
+
+for (nm in names(colData)) {
+
+    dds.list.gene[[paste0(nm, '_gene')]] <- DESeq(dds.gene[[nm]])
+}
+
+if (strip.dotted.version){
+    dds.list.gene <- lapply(dds.list.gene, lcdbwf:::strip_dotted_version_from_dds)
+  }
+```
+
+```{r rm_auxin, dependson='dds_list_KD', cache=TRUE}
+# remove auxin genes from dd_KDs.list.gene
+# use the above-calculated auxin genes, in WT/upsetplot
+auxin_genes <- list(
+    'all' =  read.csv('WT/upset_plots/changed_genes.tsv', sep='\t')
+    )
+
+# subset to the current batch: either RCC_2021_gene + original_2021_gene + DLD_2024_gene,
+# or DLDPh_2024_gene
+auxin_genes[['original_2021_gene']] <- auxin_genes[['all']] %>%
+    filter(
+        RCC_2021_gene == 1 | original_2021_gene == 1 | DLD_2024_gene == 1
+    ) %>%
+    select(names) %>%
+    unlist()
+auxin_genes[['DLD_2024_gene']] <- auxin_genes[['all']] %>%
+    filter(
+        RCC_2021_gene == 1 | original_2021_gene == 1 | DLD_2024_gene == 1
+    ) %>%
+    select(names) %>%
+    unlist()
+auxin_genes[['DLDPh_2024_gene']] <- auxin_genes[['all']] %>%
+    filter(
+        DLDPh_2024_gene == 1
+    ) %>%
+    select(names) %>%
+    unlist()
+
+
+for (nm in names(dds.list.gene)) {
+    dds.list.gene[[nm]] <- dds.list.gene[[nm]][!rownames(dds.list.gene[[nm]]) %in% auxin_genes[[nm]],]
+}
+```
+
+
+```{r results_gene_KD, cache=TRUE, dependson='rm_auxin'}
+res.list.gene <- list()
+
+# genetic batch 1
+
+res.list.gene[['CETN2_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['original_2021_gene']], contrast=c('group', 'CETN2_2h_aux', 'CETN2_untreated'), type='normal'),
+    dds='original_2021_gene',
+    label='CETN2 auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['ENY2_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['original_2021_gene']], contrast=c('group', 'ENY2_6h_aux', 'ENY2_untreated'), type='normal'),
+    dds='original_2021_gene',
+    label='ENY2 auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['PCID2_4h_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['original_2021_gene']], contrast=c('group', 'PCID2_4h_aux', 'PCID2_untreated'), type='normal'),
+    dds='original_2021_gene',
+    label='PCID2 auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['GANP_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['original_2021_gene']], contrast=c('group', 'GANP_4h_aux', 'GANP_untreated'), type='normal'),
+    dds='original_2021_gene',
+    label='GANP auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['TPR_74_4G_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['original_2021_gene']], contrast=c('group', 'TPR_74_4G_4h_aux', 'TPR_74_4G_untreated'), type='normal'),
+    dds='original_2021_gene',
+    label='TPR_74_4G auxin vs. control, aggregated to genes'
+)
+
+# genetic batch 2
+
+res.list.gene[['DLD_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLD_2024_gene']], contrast=c('group', 'DLD_aux', 'DLD_control'), type='normal'),
+    dds='DLD_2024_gene',
+    label='DLD WT auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['CETN2_3_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLD_2024_gene']], contrast=c('group', 'CETN2_3_aux', 'CETN2_3_control'), type='normal'),
+    dds='DLD_2024_gene',
+    label='CETN2/3 auxin vs. CETN2/3 control, aggregated to genes'
+)
+
+res.list.gene[['PCID2_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLD_2024_gene']], contrast=c('group', 'PCID2_aux', 'PCID2_control'), type='normal'),
+    dds='DLD_2024_gene',
+    label='PCID2 auxin vs. PCID2 control, aggregated to genes'
+)
+
+# genetic batch 3
+
+res.list.gene[['DLDPh_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLDPh_2024_gene']], contrast=c('group', 'DLDPh_aux', 'DLDPh_control'), type='normal'),
+    dds='DLDPh_2024_gene',
+    label='DLDPh WT auxin vs. control, aggregated to genes'
+)
+
+res.list.gene[['SAC3D1_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLDPh_2024_gene']], contrast=c('group', 'SAC3D1_aux', 'SAC3D1_control'), type='normal'),
+    dds='DLDPh_2024_gene',
+    label='SAC3D1 auxin vs. SAC3D1 control, aggregated to genes'
+)
+
+res.list.gene[['LENG8_aux_gene']] <- list(
+    res=lfcShrink(dds.list.gene[['DLDPh_2024_gene']], contrast=c('group', 'LENG8_aux', 'LENG8_control'), type='normal'),
+    dds='DLDPh_2024_gene',
+    label='LENG8 auxin vs. LENG8 control, aggregated to genes'
+)
+```
+
+```{r attach_KD, cache=TRUE, dependson='results_gene_KD'}
+# Docs: https://lcdb.github.io/lcdb-wf/rnaseq-rmd.html#attach
+keytype <- 'ENSEMBL'
+columns <- c('SYMBOL', 'UNIPROT', 'ALIAS')
+
+res.list.gene <- attach_extra(
+        res.list.gene,
+        config)
+
+for (name in names(res.list.gene)){
+    for (cols in c('seqnames', 'gene_type', 'intron_nb', 'exonic.gene.sizes',
+                   'GCcontent')){
+        res.list.gene[[name]][['res']][cols] <- gene.meta[rownames(res.list.gene[[name]][['res']]), cols]
+    }
+}
+```
+
+
+
+## Gene Differential expression {.tabset}
+
+Transcript counts were calculated using [Kallisto](https://pachterlab.github.io/kallisto) and
+aggregated to genes using DESeq2.
+
+The contrasts match the contrasts used for the Transcript Differential expression above.
+
+Genes that respond exclusively to auxin have been removed from the analysis prior to DEG computations.
+
+
+Here is a table summarizing the comparisons. See the [Background and
+help](#Help) section for details.
+
+```{r smry_genes_KD, results='asis'}
+dds_list <- dds.list.gene
+knitr::kable(summarize_res_list(res.list.gene))
+```
+
+
+
+## Gene Exported results
+
+The files below are TSVs that can be opened in Excel:
+
+
+```{r export_genes, results='asis', cache=TRUE, dependson='attach_KD'}
+# Write out files for full and each selection, and create a link to them in the
+# HTML generated by this RMarkdown.
+for (name in names(res.list.gene)){
+  mdcat('### ', res.list.gene[[name]][['label']])
+  fn <- paste0(NUP , '/', name, '.tsv')
+  write.table(res.list.gene[[name]][['res']], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
+  mdcat('- [', fn, '](', fn, '), results for ', res.list.gene[[name]][['label']])
+}
+
+# merge results for all contrasts of the batch
+df2 <- res.list.gene[[names(res.list.gene)[1]]][['res']]
+df2 <- as.data.frame(df2)
+df2 <- select(df2, gene, SYMBOL, UNIPROT, ALIAS, seqnames, gene_type, intron_nb,
+              exonic.gene.sizes, GCcontent, log2FoldChange, padj)
+
+constant_cols <- c("gene", "SYMBOL", "UNIPROT", "ALIAS", "seqnames", "gene_type", "intron_nb", "exonic.gene.sizes", "GCcontent")
+
+names(df2) <- unlist(c(constant_cols, 
+                paste0(names(res.list.gene)[1], "_log2FoldChange"),
+                paste0(names(res.list.gene)[1], "_padj")))
+if (length(names(res.list.gene)) > 1) {
+    for (i in 2:length(names(res.list.gene))){
+        df1 <- res.list.gene[[names(res.list.gene)[i]]][['res']]
+        df1 <- as.data.frame(df1)
+        df1 <- select(df1, gene, log2FoldChange, padj)
+        names(df1) <- c("gene", paste0(names(res.list.gene)[i], "_log2FoldChange"), paste0(names(res.list.gene)[i], "_padj"))
+        df2 <- merge(df2, df1, by = c("gene"))
+    }
+}
+
+mdcat('### Merged results')
+write.table(df2, file=paste0(NUP , '/', NUP, '_merged_gene.tsv'), sep = '\t', quote = FALSE, row.names = FALSE)
+mdcat('- [', NUP , '/', NUP, '_merged_gene.tsv](', NUP , '/', NUP,
+      '_merged_gene.tsv), merged results for all contrasts, aggregated to genes. TPM counts are indicated.')
+```
+
+
+## Clustered heatmaps of DEG
+
+
+```{r seed}
+# set the seed for reproducibility, but don't cache it
+set.seed(1)
+```
+
+
+```{r mclust_funcs, results='hide'}
+add_mclust_clusters <- function(df.i) {
+    #print(grepl("log2FoldChange", colnames(df.i), perl = T))
+    temp.df <- as.matrix(df.i[ , grepl("log2FoldChange", colnames(df.i), perl = T)]) # a temp matrix for k means. 
+    temp.df[ is.na(temp.df) ] <- 0
+
+    # original
+    #d_clust <- Mclust(as.matrix(temp.df), G=5:25)
+    # provision on subsample, to work with large datasets
+    subsampling <- min(1e3, nrow(temp.df))
+    d_clust <- Mclust(as.matrix(temp.df), G=5:25,
+        initialization=list(subset=sample(1:nrow(temp.df), size=subsampling)))
+    num.cluster <- dim(d_clust$z)[2] # this is the optimal k, based on Bayesian Information Criterion (BIC). 
+
+    gc(reset=T)
+    cluster <- kmeans(temp.df, num.cluster, iter.max = 1000)
+    df.i$cluster <-cluster$cluster
+
+    df.i <- df.i[ order(df.i$gene), ]
+    df.i <- df.i[ order(df.i$cluster), ]
+
+    return(df.i)
+}
+
+plot_clust_hm <- function(df.i, label, outdir) {
+    # Plotting
+    dm <- df.i[ , grepl("log2FoldChange", colnames(df.i)) ]
+    dm[ is.na(dm) ] <- 0
+    dm[ dm > 2 ] <- 2 # set limits for the colors
+    dm[ dm < -2 ] <- -2
+    dm <- dm[ rev(rownames(dm)), ] # reverse the matrix so the cluster #1 can be the top.
+
+    # simplify names to fit the graph
+    colnames(dm) <- gsub("_log2FoldChange", "", colnames(dm))
+    dm <- as.matrix(dm)
+
+    # find out where the cluster boundaries are
+    line.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster))))
+    line.positions <- line.positions[ -length(line.positions) ] # removing the last one because it overlaps with the box outline
+    cl.num.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster)))) - rev(table(df.i$cluster)/sum(table(df.i$cluster)))/2
+
+    # pdf
+    fn <- paste0(outdir, "/Clustering_", label, '.pdf')
+    pdf(file = fn, width=ncol(dm)/2, height = 12)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    # for the clustered result
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(-2,2,length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off() # pdf
+
+    png(filename= paste0(outdir, "/Clustering_", label, '.png'),
+        width=ncol(dm)/2, height = 12, units = "in", res = 120)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(-2,2,length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off()
+
+    cat(paste0('\n\n![', outdir, "/Clustering_", label, '.png', ']', '(', outdir, "/Clustering_", label, '.png', ')\n\n'))
+    cat(paste0('\n\n- [', fn, ']', '(', fn, ')\n\n'))
+}
+```
+
+```{r import_df2, results='hide', cache=TRUE, dependson='export_gene'}
+# split the res.list LFCs by batch
+#c make empty list of batch names
+batches <- lapply(dds.list.gene, function(x) { list()}) 
+
+for (nm in names(res.list.gene)) {
+    bt <- res.list.gene[[nm]][['dds']]
+    batches[[bt]] <- unlist(c(batches[[bt]], nm))
+}
+
+dfs <- lapply(batches, function(b) { df2 %>% select(any_of(constant_cols), contains(b))})
+```
+
+
+```{r calc_clust_transcript, results='asis', cache=TRUE, dependson='import_df2'}
+# calc the clusters and add to dfs
+dfs_cl <- lapply(dfs, add_mclust_clusters)
+```
+
+```{r signif}
+# get list og significant genes per batch:
+sig_genes <- lapply(dfs, function(x) {
+    idx <- x %>%
+        select(contains('padj'))
+    idx <- idx <= 0.05
+    idx <- idx %>% rowSums(na.rm=TRUE)
+    # keep if at least 1 was TRUE
+    idx <- idx > 0
+    sig_gn <- x[idx,'gene']
+    return(sig_gn)
+})
+
+# cluster the significant genes, again per batch
+dfs_cl_sig <- list()
+
+for (bt in names(dfs)) {
+    dfs_cl_sig[[bt]] <- add_mclust_clusters(dfs[[bt]] %>% filter(gene %in% sig_genes[[bt]]) )
+}
+
+```
+
+```{r merge_batches}
+merged <- list()
+
+# 2024 samples together
+merged[['2024_samples']] <- merge(
+    dfs[['DLD_2024_gene']],
+    dfs[['DLDPh_2024_gene']],
+    by=constant_cols, all=TRUE)
+# DLD-background samples together
+merged[['DLD_samples']] <- merge(
+    dfs[['original_2021_gene']],
+    dfs[['DLD_2024_gene']],
+    by=constant_cols, all=TRUE)
+# all samples
+merged[['all_samples']] <- merge(merged[['DLD_samples']],
+    dfs[['DLDPh_2024_gene']],
+    by=constant_cols, all=TRUE)
+
+# subset to the significant genes, but the rows don't match between DLD and DLDPh because different
+# list of auxin genes
+merged_cl_sig <- list()
+merged_cl_sig[['2024_samples']] <- merged[['2024_samples']] %>%
+    filter(gene %in% unique(c(sig_genes[['DLD_2024_gene']], sig_genes[['DLDPh_2024_gene']])))
+merged_cl_sig[['DLD_samples']] <- merged[['DLD_samples']] %>%
+    filter(gene %in% unique(c(sig_genes[['original_2021_gene']], sig_genes[['DLD_2024_gene']])))
+merged_cl_sig[['all_samples']] <- merged[['all_samples']] %>%
+    filter(gene %in% unique(unlist(sig_genes)))
+
+for (bt in names(merged_cl_sig)) {
+    merged_cl_sig[[bt]] <- add_mclust_clusters(merged_cl_sig[[bt]])
+}
+
+```
+
+
+### Significant genes, all samples {.tabset}
+
+Significant at FDR <= 0.05.
+
+```{r plot_clust_allbatches_sig, results='asis', fig.width=10, fig.height=8}
+for (bt in names(merged_cl_sig)) {
+    cat(paste0('\n\n#### ', bt, '\n'))
+    plot_clust_hm(merged_cl_sig[[bt]], paste0(bt, '_all_samples_significant_genes'), NUP)
+    fn <- paste0(NUP, '/', bt, '_all_samples_significant_genes.tsv')
+    write.table(merged_cl_sig[[bt]], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
+    cat(paste0('- [', fn, '](', fn, '): results in TSV'))
+
+}
+```
+
+
+
+# Session info
+For reproducibility purposes, here is the output of `sessionInfo()` showing the
+versions of all packages used here.
+
+```{r, collapse=FALSE}
+sessionInfo()
+```
+
+

@@ -1,0 +1,42 @@
+# by-product of MacOS finder
+.DS_Store
+._.DS_Store
+*/.DS_Store
+*/._.DS_Store
+*/*/.DS_Store
+*/*/._.DS_Store
+
+# conda environments
+env-dexseq
+env-r
+env
+
+# snakemake environments
+workflows/*/.snakemake
+
+# data
+workflows/rnaseq/data
+workflows/rnaseq/references
+
+# downstream data
+workflows/rnaseq/downstream-differential-usage/aggregated_results
+workflows/rnaseq/downstream-differential-usage/*.html
+workflows/rnaseq/downstream-differential-usage/annotation
+workflows/rnaseq/downstream-differential-usage/exon
+workflows/rnaseq/downstream-differential-usage/intron
+workflows/rnaseq/downstream-gene-expression/KD
+workflows/rnaseq/downstream-gene-expression/WT
+workflows/rnaseq/downstream-gene-expression/figure
+workflows/rnaseq/downstream-gene-expression/*.html
+
+# log files
+workflows/*/Snakefile_*.log
+workflows/*/logs
+workflows/*/slurm-*.out
+
+# cache files
+*/__pycache__
+*/*/__pycache__
+workflows/*/AnnotationHubCache
+workflows/*/downstream-*/*_cache
+workflows/*/downstream-*/*_files
