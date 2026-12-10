@@ -1,0 +1,407 @@
+---
+title: Differential exon and intron usage analysis - aggregation of all strains
+output:
+    html_document:
+        code_folding: hide
+        toc: true
+        toc_float: true
+        toc_depth: 3
+---
+
+```{r global_options, include=FALSE}
+# Sets up global options for rendering RMarkdown into HTML.
+knitr::opts_chunk$set(
+  warning=FALSE,
+  message=FALSE,
+  cache.lazy = FALSE
+)
+```
+
+```{r libraries}
+library(dplyr)
+library(GenomicFeatures)
+library(stringr)
+library(mclust)
+library(RColorBrewer)
+library(ggplot2)
+```
+
+```{r configs, cache=TRUE}
+# ----------------------------
+features <- c('exon', 'intron')
+outdir <- 'aggregated_results'
+dir.create(outdir)
+
+# order for strains in heatmap
+kd_list <- c('IAA_vs_Ctlr', 'PB_vs_Ctlr', 'PB_IAA_vs_Ctlr', 'PB_IAA_vs_PB')
+subset_order <- c('IAA_vs_Ctlr', 'PB_IAA_vs_PB')
+
+config <- list(
+  # annotation
+  'gtf_fn' = '../references/annotation.gtf',
+  # differential expression results
+  'de_res_fn' = list(),
+  # DEXseq report summary
+  'tsv_exon' = list(),
+  'tsv_intron' = list(),
+  # DEXseq RDS object
+  'rds_exon' = list(),
+  'rds_intron' = list()
+)
+
+for (kd in kd_list) {
+  config[['rds_exon']][[kd]] <- paste0('rds/res_i_featurecounts_', kd, '_exons.rds')
+  config[['rds_intron']][[kd]] <- paste0('rds/res_i_featurecounts_', kd, '_introns.rds')
+}
+```
+
+# Overview
+
+Here we aggregate the DEXseq differential exon and intron usage analyses from all the strains.
+
+```{r gtf, cache=TRUE, dependson='configs'}
+# Make txdb from gtf
+gtf <- rtracklayer::readGFF(config[['gtf_fn']])
+```
+
+```{r load_res_i, results='asis', cache=TRUE, dependson='configs'}
+res_list <- list()
+
+for (kd in kd_list) {
+  res_list[[kd]] <- list()
+  for (ft in features) {
+    res_list[[kd]][[ft]] <- readRDS(config[[paste0('rds_', ft)]][[kd]])
+  }
+}
+```
+
+```{r sig_matrix, cache=TRUE, dependson='load_res_i'}
+# identify significant exons and introns
+alpha <- 0.1
+
+sig_matrix <- list()
+gene_sig_matrix <- list()
+gene_exonnumber_matrix <- list()
+
+for (ft in features) {
+  sig_matrix[[ft]] <- lapply(names(res_list), function(x) {
+    res_list[[x]][[ft]] %>%
+      as.data.frame() %>%
+      dplyr::select(padj, genomicData.seqnames, genomicData.start, genomicData.end,
+        genomicData.width, genomicData.strand) %>%
+      mutate(
+        transcriptID = rownames(.),
+        "{x}" := (padj < alpha) & !is.na(padj)) %>%
+      dplyr::select(-padj)
+  })
+  sig_matrix[[ft]] <- purrr::reduce(.x = sig_matrix[[ft]], merge,
+    by = c('transcriptID', 'genomicData.seqnames', 'genomicData.start', 'genomicData.end',
+      'genomicData.width', 'genomicData.strand'), all = T) %>%
+    tibble::remove_rownames() %>%
+    tibble::column_to_rownames(var="transcriptID")
+  # exons missing in a res_i are NA in the sig_matrix, convert to 0 because not significant padj
+  sig_matrix[[ft]][is.na(sig_matrix[[ft]])] <- 0
+
+
+  # identify genes with significant exon
+  gene_sig_matrix[[ft]] <- sig_matrix[[ft]] %>%
+    dplyr::select(-genomicData.seqnames, -genomicData.start, -genomicData.end,
+        -genomicData.width, -genomicData.strand) %>%
+    mutate(transcriptID = rownames(.)) %>%
+    tidyr::separate(col=transcriptID, into=c('geneID', NA), sep=':E') %>%
+    group_by(geneID) %>%
+    summarise(across(everything(), sum))
+
+  # make matrix of number of exon per gene, to calc the fractions of sig exons later
+  gene_exonnumber_matrix[[ft]] <- sig_matrix[[ft]] %>%
+    dplyr::select(-genomicData.seqnames, -genomicData.start, -genomicData.end,
+        -genomicData.width, -genomicData.strand) %>%
+    mutate(transcriptID = rownames(.)) %>%
+    tidyr::separate(col=transcriptID, into=c('geneID', NA), sep=':E') %>%
+    group_by(geneID) %>%
+    summarise(across(everything(), length))
+}
+```
+
+# Matrices of significant exons or introns
+
+The TSV below summarizes in a 0 / 1 matrix the DEU in every strain.
+
+The second link corresponds to a matrix giving the number of DEU exons for each of the genes, in each of the
+strains.
+
+
+```{r save_tsvs, results='asis'}
+# we can use the original GTF to add the SYMBOL to genes
+lookup <- gtf %>%
+  as.data.frame() %>%
+  dplyr::select(gene_id, gene_name) %>%
+  distinct()
+rownames(lookup) <- lookup[['gene_id']]
+
+for (ft in features) {
+  # significant exons
+  outdir <- 'DEXSeqReport_aggregation'
+  dir.create(outdir, showWarnings = FALSE)
+
+  tsv_fn <- paste0(outdir, '/significant_', ft, 's_matrix.tsv')
+  sig_matrix[[ft]] %>%
+    mutate(transcript_id = rownames(.)) %>%
+    tidyr::separate(col=transcript_id, into=c('genomicData.gene_id', NA), sep=':E', remove=FALSE) %>%
+    mutate(genomicData.gene_name = lookup[genomicData.gene_id, 'gene_name']) %>%
+    dplyr::select(transcript_id, contains('genomicData'), everything()) %>%
+    write.table(file=tsv_fn, sep = '\t', col.names = TRUE, row.names = FALSE, quote = FALSE)
+
+  cat(paste0('\n\n 0/1 matrix of significant ', ft, 's (padj < 0.1) in all samples:\n\n'))
+  cat(paste0('\n\n- [', tsv_fn, '](', tsv_fn, ')\n\n'))
+
+  tsv_fn <- paste0(outdir, '/genes_with_significant_', ft, 's_matrix.tsv')
+  gene_sig_matrix[[ft]] %>%
+    mutate(gene_name = lookup[geneID, 'gene_name']) %>%
+    dplyr::select(geneID, gene_name, everything()) %>%
+    write.table(file=tsv_fn, sep = '\t', col.names = TRUE, row.names = FALSE, quote = FALSE)
+  cat(paste0('\n\n Matrix of number of significant ', ft, 's per gene (padj < 0.1) in all samples:\n\n'))
+  cat(paste0('\n\n- [', tsv_fn, '](', tsv_fn, ')\n\n'))
+}
+```
+
+# Heatmap {.tabset}
+
+The heatmap below represents the fraction of differentially used exons (number of significant exon / total number
+of exon, for each strain). Only genes with significant exon in at least 1 strain are represented.
+
+To plot the heatmap, the same function developped for the DE analysis clustered heatmap was used, for consistency.
+
+
+
+```{r seed}
+# do not cache the seed
+set.seed(1)
+```
+
+
+```{r heatmap_split, results='asis', cache=TRUE, dependson='sig_matrix'}
+add_mclust_clusters <- function(df.i) {
+    temp.df <- as.matrix(df.i) # a temp matrix for k means. 
+    temp.df[ is.na(temp.df) ] <- 0
+
+    d_clust <- Mclust(as.matrix(temp.df), G=5:25, verbose=FALSE)
+    num.cluster <- dim(d_clust$z)[2] # this is the optimal k, based on Bayesian Information Criterion (BIC). 
+
+    gc(reset=T)
+    cluster <- kmeans(temp.df, num.cluster, iter.max = 1000)
+    df.i$cluster <-cluster$cluster
+
+    df.i <- df.i[ order(df.i$cluster), ]
+
+    return(df.i)
+}
+
+plot_clust_hm <- function(df.i, label, outdir_i, lims=c(-1,1)) {
+    # Plotting
+    dm <- df.i %>% dplyr::select(-cluster)
+    dm[ is.na(dm) ] <- 0
+    dm[ dm > lims[[2]] ] <- lims[[2]] # set limits for the colors
+    dm[ dm < lims[[1]] ] <- lims[[1]]
+    dm <- dm[ rev(rownames(dm)), ] # reverse the matrix so the cluster #1 can be the top.
+
+    # simplify names to fit the graph
+    colnames(dm) <- gsub("_log2FoldChange", "", colnames(dm))
+    dm <- as.matrix(dm)
+
+    # find out where the cluster boundaries are
+    line.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster))))
+    line.positions <- line.positions[ -length(line.positions) ] # removing the last one because it overlaps with the box outline
+    cl.num.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster)))) - rev(table(df.i$cluster)/sum(table(df.i$cluster)))/2
+
+    # pdf
+    fn <- paste0(outdir_i, "/Clustering_", label, '.pdf')
+    pdf(file = fn, width=ncol(dm)/2, height = 12)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    # for the clustered result
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(lims[[1]], lims[[2]],length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off() # pdf
+
+    png(filename= paste0(outdir_i, "/Clustering_", label, '.png'),width=ncol(dm)/2, height = 12, units = "in", res = 120)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(lims[[1]], lims[[2]],length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off()
+
+    cat(paste0('\n\n![', outdir_i, "/Clustering_", label, '.png', ']', '(', outdir_i, "/Clustering_", label, '.png', ')\n\n'))
+    cat(paste0('\n\n- [', fn, ']', '(', fn, ')\n\n'))
+
+    tsv_fn <- paste0(outdir_i, '/Clustering_', label, '.tsv')
+    df.i %>%
+      mutate(geneID = rownames(.)) %>%
+      dplyr::select(geneID, cluster, everything()) %>%
+      write.table(file=tsv_fn, sep = '\t', col.names = TRUE, row.names = FALSE, quote = FALSE)
+    cat(paste0('\n\n- [', tsv_fn, '](', tsv_fn, ')\n\n'))
+}
+
+for (ft in features) {
+  outdir <- 'DEXSeqReport_aggregation'
+  # plot ratios of sig exons per gene
+  sig_ratios <- ( gene_sig_matrix[[ft]] %>%
+    tibble::remove_rownames() %>%
+    tibble::column_to_rownames(var="geneID")
+    ) / (
+    gene_exonnumber_matrix[[ft]] %>%
+      tibble::remove_rownames() %>%
+      tibble::column_to_rownames(var="geneID"))
+  # remove genes with 0s all accross
+  sig_ratios <- sig_ratios[ rowSums(sig_ratios) > 0, ]
+
+  # plot clustered heatmap=
+  sig_ratios_cl <- add_mclust_clusters(sig_ratios)
+
+  cat(paste0('\n\n## Ratio of significant ', ft, ' in genes\n\n'))
+  plot_clust_hm(sig_ratios_cl, label=paste0('number_sig_', ft, '_per_gene'), outdir_i=outdir)
+
+}
+
+```
+
+
+
+
+
+
+# Overview
+
+Here we aggregate the DEXseq differential exon usage and intron usage analyses from all the strains.
+
+
+```{r load_data, results='asis', cache=TRUE, dependson='configs'}
+res_list <- list()
+
+for (feature in features) {
+  res_list[[feature]] <- read.csv(
+    paste0('DEXSeqReport_aggregation/Clustering_number_sig_', ft, '_per_gene.tsv'), sep='\t', check.names=FALSE)
+}
+
+# merge introns and exons, 1 concatenated column per sample
+res_list[['both_concat']] <- rbind(
+  res_list[[ features[[1]] ]] %>% mutate(geneID = paste0(geneID, '_', features[[1]])),
+  res_list[[ features[[2]] ]] %>% mutate(geneID = paste0(geneID, '_', features[[2]]))
+)
+
+# add clustering of only the contrasts used in figure 7C
+res_list[['both_concat_sub']] <- res_list[['both_concat']] %>%
+  dplyr::select(-PB_IAA_vs_Ctlr, -PB_vs_Ctlr)
+```
+
+
+The heatmaps below represents the fraction of differentially used exons or introns (number of significant exon / total number
+of exon, for each strain). Only genes with significant exon or intron in at least 1 strain are represented.
+
+To plot the heatmap, the same function developped for the DE analysis clustered heatmap was used, for consistency.
+
+
+```{r clustering, results='asis', cache=TRUE, dependson='sig_matrix'}
+set.seed(1)
+
+# mclust needs count matrix
+clustered <- list()
+
+clustered[['both_concat']] <- res_list[['both_concat']] %>%
+  tibble::remove_rownames() %>%
+  tibble::column_to_rownames('geneID') %>%
+  dplyr::select(-cluster) %>%
+  add_mclust_clusters()
+
+clustered[['both_concat_sub']] <- res_list[['both_concat_sub']] %>%
+  tibble::remove_rownames() %>%
+  tibble::column_to_rownames('geneID') %>%
+  dplyr::select(-cluster) %>%
+  add_mclust_clusters()
+
+```
+
+# Heatmaps with gene clusters {.tabset}
+
+The following heatmaps were generated after calculating clusters of genes. Conditions (strains) were not clustered.
+
+
+```{r heatmap, results='asis', cache=TRUE, dependson='clustering'}
+plot_clust_hm <- function(df.i, label, outdir_i, lims=c(-1,1)) {
+    # Plotting
+    dm <- df.i %>% dplyr::select(-cluster)
+    dm[ is.na(dm) ] <- 0
+    dm[ dm > lims[[2]] ] <- lims[[2]] # set limits for the colors
+    dm[ dm < lims[[1]] ] <- lims[[1]]
+    dm <- dm[ rev(rownames(dm)), ] # reverse the matrix so the cluster #1 can be the top.
+
+    # simplify names to fit the graph
+    colnames(dm) <- gsub("_log2FoldChange", "", colnames(dm))
+    dm <- as.matrix(dm)
+
+    # find out where the cluster boundaries are
+    line.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster))))
+    line.positions <- line.positions[ -length(line.positions) ] # removing the last one because it overlaps with the box outline
+    cl.num.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster)))) - rev(table(df.i$cluster)/sum(table(df.i$cluster)))/2
+
+    # pdf
+    fn <- paste0(outdir_i, "/Clustering_", label, '.pdf')
+    pdf(file = fn, width=ncol(dm)/2, height = 12)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    # for the clustered result
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(lims[[1]], lims[[2]],length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off() # pdf
+
+    png(filename= paste0(outdir_i, "/Clustering_", label, '.png'),width=ncol(dm)/2, height = 12, units = "in", res = 120)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(lims[[1]], lims[[2]],length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off()
+
+    cat(paste0('\n\n![', outdir_i, "/Clustering_", label, '.png', ']', '(', outdir_i, "/Clustering_", label, '.png', ')\n\n'))
+    cat(paste0('\n\n- [', fn, ']', '(', fn, ')\n\n'))
+
+    tsv_fn <- paste0(outdir_i, '/Clustering_', label, '.tsv')
+    df.i %>%
+      mutate(geneID = rownames(.)) %>%
+      dplyr::select(geneID, cluster, everything()) %>%
+      write.table(file=tsv_fn, sep = '\t', col.names = TRUE, row.names = FALSE, quote = FALSE)
+    cat(paste0('\n\n- [', tsv_fn, '](', tsv_fn, ')\n\n'))
+}
+
+
+cat('\n\n## Ratio of significant exon and intron in genes, exons and introns concatenated per condition\n\n')
+plot_clust_hm(
+  clustered[['both_concat']][c(kd_list, 'cluster')],
+  label='ratio_sig_exon_or_intron_per_gene_concatenated_per_condition',
+  outdir_i=outdir)
+
+
+cat('\n\n## Subset Ratio of significant exon and intron in genes, exons and introns concatenated per condition\n\n')
+plot_clust_hm(
+  clustered[['both_concat_sub']][c(subset_order, 'cluster')],
+  label='subset_ratio_sig_exon_or_intron_per_gene_concatenated_per_condition',
+  outdir_i=outdir)
+```
+
+
+
