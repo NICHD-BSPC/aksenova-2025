@@ -1,0 +1,392 @@
+---
+title: Differential expression analysis
+output:
+    html_document:
+        code_folding: hide
+        toc: true
+        toc_float: true
+        toc_depth: 3
+---
+
+```{r global_options, include=FALSE}
+# Sets up global options for rendering RMarkdown into HTML.
+knitr::opts_chunk$set(
+    warning=FALSE,
+    message=FALSE,
+    cache.extra_file_dep_1 = file.info('../config/sampletable.tsv')$mtime,
+    cache.extra_file_dep_2 = file.info('../data/rnaseq_aggregation/featurecounts.txt')$mtime
+)
+```
+
+
+```{r libraries}
+library(AnnotationHub)
+library(BiocParallel)
+library(clusterProfiler)
+library(cowplot)
+library(DESeq2)
+library(dplyr)
+library(DT)
+library(genefilter)
+library(ggplot2)
+library(gridExtra)
+library(plotly)
+library(purrr)
+library(readr)
+library(reshape)
+library(tibble)
+library(tximport)
+library(UpSetR)
+library(mclust)
+library(RColorBrewer)
+```
+
+```{r lcdbwf, results='hide'}
+# Load the lcdbwf R package, which is stored locally.
+# This package has many custom functions used throughout this document.
+devtools::document('../../../lib/lcdbwf')
+devtools::load_all('../../../lib/lcdbwf')
+```
+
+
+```{r config}
+config <- lcdbwf:::load_config('config.yaml')
+
+# To keep this Rmd streamlined, much of the text is stored in a different file,
+# text.yaml, and accessed via the `text` list after it is loaded here.
+text <- yaml::yaml.load_file('text.yaml')
+
+parallel <- config$parallel$parallel
+if (config$parallel$parallel){
+    register(MulticoreParam(config$parallel$cores))
+}
+```
+
+
+```{r coldata_setup}
+# Set up all of the metadata for the samples and experimental design. Use this
+# chunk to modify if needed.
+colData <- read.table(config$main$sampletable, sep='\t', header=TRUE, stringsAsFactors=FALSE)
+
+# lcdb-wf requires that the first column of the sampletable contains sample
+# names. Use that to set the rownames.
+rownames(colData) <- colData[,1]
+```
+
+```{r dds_initial, cache=TRUE, config=c(config$main, config$toggle$salmon, config$toggle$kallisto)}
+# Convert featureCounts gene-level counts into DESeq2 object, and run
+# variance-stabiliizing transform.
+dds_initial <- lcdbwf:::make_dds(
+  list(sampletable=colData, design=~1),
+  config=config,
+  parallel=config$parallel$parallel
+)
+vsd <- varianceStabilizingTransformation(dds_initial, blind=TRUE)
+```
+
+# Experiment overview
+
+Here is the sample table with metadata used for this analysis:
+
+```{r print_coldata}
+exclude.for.printing <- c('featurecounts.path', 'salmon.path', 'kallisto.path',
+                          'orig_filename', 'orig_filename_R2', 'layout',
+                          'sizeFactor')
+colData(dds_initial) %>%
+    as.data.frame() %>%
+    dplyr::select(-contains(exclude.for.printing)) %>%
+    datatable()
+```
+
+
+
+```{r dds_list, cache=TRUE, config=config$main}
+# Create a list of dds objects used as the basis for differential expression.
+lst <- list(
+            main=list(
+                sampletable=colData,
+                design= ~ group + 0)
+          )
+dds_list <- map(lst, lcdbwf:::make_dds, config=config, parallel=config$parallel$parallel)
+```
+
+
+
+# Differential expression {.tabset}
+
+Now we perform differential expression analysis for the contrasts listed in the
+table below.
+
+Under the table are tabs, one for each contrast. Under each contrast's tab,
+there are more tabs for the various output.
+
+```{r results_01, dependson='dds_list', cache=TRUE}
+# Perform differential expression testing.
+contr_01_IAA_vs_control <- lcdbwf:::make_results(
+  dds_name='main',
+  contrast=c('group', 'IAA_4h', 'Ctrl'),
+  type='ashr',
+  label='LENG8 IAA 4h vs. control'
+)
+```
+
+```{r results_02, dependson='dds_list', cache=TRUE}
+contr_02_PB_vs_control <- lcdbwf:::make_results(
+  dds_name='main',
+  contrast=c('group', 'PB_6h', 'Ctrl'),
+  type='ashr',
+  label='LENG8 PB 6h vs. control'
+)
+```
+
+```{r results_03, dependson='dds_list', cache=TRUE}
+contr_03_PB_IAA_vs_control <- lcdbwf:::make_results(
+  dds_name='main',
+  contrast=c('group', 'PB_IAA_6h', 'Ctrl'),
+  type='ashr',
+  label='LENG8 PB IAA 6h vs. control'
+)
+```
+
+
+```{r results_04, dependson='dds_list', cache=TRUE}
+contr_04_PB_IAA_vs_PB <- lcdbwf:::make_results(
+  dds_name='main',
+  contrast=c('group', 'PB_IAA_6h', 'PB_6h'),
+  type='ashr',
+  label='LENG8 PB IAA 6h vs. PB'
+)
+```
+
+
+```{r assemble_variables, cache=TRUE, config=config$annotation, dependson=knitr::all_labels()[grepl("^results_", knitr::all_labels())]}
+res_list <- lcdbwf:::collect_objects("^contr_[^_]+_")
+res_list <- lcdbwf:::attach_extra(res_list, config)
+```
+
+```{r summary, results='asis'}
+lcdbwf:::folded_markdown(text$results_table, "Help for table")
+lcdbwf:::summarize_res_list(res_list) %>% datatable
+```
+
+```{r reportresults, results='asis', config=c(text$results_plots, config$toggle$results_diagnostics, config$plotting$diagnostics_results_names), dependson='assemble_variables', cache=TRUE}
+# Create nested tabs showing the results.
+# First level of tabs will be labels of results; second level will be different
+# output (MA plot, volcano plot, etc)
+lcdbwf:::build_results_tabs(res_list, dds_list, config, text)
+```
+
+```{r upsetplots, results='asis', eval=length(res_list)>1, config=config$annotation}
+# Compare overlap across multiple differential expression contrasts.
+lcdbwf:::mdcat(text$upset_plots)
+lcdbwf:::plot_upsets(res_list, label_column=config$annotation$label_column)
+```
+
+# Exported results
+
+```{r excel, results='asis'}
+lcdbwf:::exported_excel(res_list, dds_list, file='results/consolidated_results.xlsx')
+```
+
+Here is a single Excel file with one worksheet for each contrast: [results/consolidated_results.xlsx](results/consolidated_results.xlsx)
+
+Alternatively, the files below are TSVs that can be opened in Excel or used
+progammatically with downstream tools:
+
+```{r write_output, results='asis'}
+# Write out files for full and each selection, and create a link to them in the
+# HTML generated by this RMarkdown.
+tbl <- lcdbwf:::exported_tsvs(res_list)
+knitr::kable(tbl, row.names=FALSE)
+```
+
+```{r export_genes, results='asis', cache=TRUE, dependson='assemble_variables'}
+# merge results for all contrasts
+df2 <- res_list[[names(res_list)[1]]][['res']]
+df2 <- as.data.frame(df2)
+df2 <- dplyr::select(df2, gene, SYMBOL, UNIPROT, ALIAS, log2FoldChange, padj) 
+names(df2) <- c("gene", 'SYMBOL', 'UNIPROT', 'ALIAS',
+                paste0(names(res_list)[1], "_log2FoldChange"),
+                paste0(names(res_list)[1], "_padj"))
+if (length(names(res_list)) > 1) {
+    for (i in 2:length(names(res_list))){
+        df1 <- res_list[[names(res_list)[i]]][['res']]
+        df1 <- as.data.frame(df1)
+        df1 <- dplyr::select(df1, gene, log2FoldChange, padj)
+        names(df1) <- c("gene", paste0(names(res_list)[i], "_log2FoldChange"), paste0(names(res_list)[i], "_padj"))
+        df2 <- merge(df2, df1, by = c("gene"))
+    }
+}
+# add the counts
+ctsdf <- as.data.frame(counts(dds_list$main, normalize=TRUE))
+ctsdf <- rownames_to_column(ctsdf, "gene")
+df2 <- merge(df2, ctsdf, by = c("gene"))
+
+mdcat('## Merged results')
+write.table(df2, file=paste0('results/all_contrasts_merged_gene.tsv'), sep = '\t', quote = FALSE, row.names = FALSE)
+mdcat('- [results/all_contrasts_merged_gene.tsv](results/all_contrasts_merged_gene.tsv), merged results for all contrasts, aggregated to genes. TPM counts are indicated.')
+```
+
+
+
+```{r combined_rds, cache=TRUE, dependson='assemble_variables'}
+obj <- lcdbwf:::compose_results(res_list, dds_list)
+saveRDS(obj, file='combined.Rds', compress=FALSE)
+```
+
+
+## Clustered heatmaps of DEG
+
+
+```{r seed}
+# set the seed for reproducibility, but don't cache it
+set.seed(1)
+```
+
+
+```{r mclust_funcs, results='hide'}
+add_mclust_clusters <- function(df.i) {
+    temp.df <- as.matrix(df.i[ , grepl("log2FoldChange", colnames(df.i), perl = T)]) # a temp matrix for k means. 
+    temp.df[ is.na(temp.df) ] <- 0
+
+    d_clust <- Mclust(as.matrix(temp.df), G=5:25)
+    num.cluster <- dim(d_clust$z)[2] # this is the optimal k, based on Bayesian Information Criterion (BIC). 
+
+    gc(reset=T)
+    cluster <- kmeans(temp.df, num.cluster, iter.max = 1000)
+    df.i$cluster <-cluster$cluster
+
+    df.i <- df.i[ order(df.i$gene), ]
+    df.i <- df.i[ order(df.i$cluster), ]
+
+    return(df.i)
+}
+
+plot_clust_hm <- function(df.i, label) {
+    # Plotting
+    dm <- df.i[ , grepl("log2FoldChange", colnames(df.i)) ]
+    dm[ is.na(dm) ] <- 0
+    dm[ dm > 2 ] <- 2 # set limits for the colors
+    dm[ dm < -2 ] <- -2
+    dm <- dm[ rev(rownames(dm)), ] # reverse the matrix so the cluster #1 can be the top.
+
+    # simplify names to fit the graph
+    colnames(dm) <- gsub("_log2FoldChange", "", colnames(dm))
+    dm <- as.matrix(dm)
+
+    # find out where the cluster boundaries are
+    line.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster))))
+    line.positions <- line.positions[ -length(line.positions) ] # removing the last one because it overlaps with the box outline
+    cl.num.positions <- cumsum(rev(table(df.i$cluster)/sum(table(df.i$cluster)))) - rev(table(df.i$cluster)/sum(table(df.i$cluster)))/2
+
+    # pdf
+    fn <- paste0("Clustering_", label, '.pdf')
+    pdf(file = fn, width=ncol(dm)/2, height = 12)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    # for the clustered result
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(-2,2,length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off() # pdf
+
+    png(filename= paste0("Clustering_", label, '.png'),width=ncol(dm)/2, height = 12, units = "in", res = 120)
+
+    par(mfrow=c(1,1), mar=c(0.5,1.5,12,1.5))
+    layout(matrix(c(1,1), 1, 1, byrow = F), widths=c(ncol(dm)))
+
+    image(t(dm), col=brewer.pal(11, "RdBu"), breaks=seq(-2,2,length.out=12), xaxt="n", yaxt="n")
+    text(seq(0, 1, by=1/(ncol(dm)-1)), 1.01, labels = colnames(dm), xpd=T, adj = 0, srt=90, cex=0.6)
+    abline(h=line.positions, col="black")
+    text(1+1/ncol(dm), cl.num.positions, labels = names(cl.num.positions), xpd=T)
+    dev.off()
+
+    cat(paste0('\n\n![', "Clustering_", label, '.png', ']', '(', "Clustering_", label, '.png', ')\n\n'))
+    cat(paste0('\n\n- [', fn, ']', '(', fn, ')\n\n'))
+}
+```
+
+```{r import_df2, results='hide', cache=TRUE, dependson='export_genes'}
+dfs <- list('all_contrasts' = df2)
+
+# setup the different batches
+batches <- list('all_contrasts')
+
+# also want to subset to the contrasts for figure 7C
+dfs[['figure7C']] <- dfs[['all_contrasts']] %>%
+    dplyr::select(-PB_vs_control_log2FoldChange, -PB_vs_control_padj,
+        -PB_IAA_vs_control_log2FoldChange, -PB_IAA_vs_control_padj)
+batches <- c(batches, 'figure7C') %>% unlist()
+```
+
+
+```{r calc_clust_transcript, results='asis', cache=TRUE, dependson='import_df2'}
+# calc the clusters and add to dfs
+dfs_cl <- lapply(dfs, add_mclust_clusters)
+```
+
+```{r signif, cache=TRUE, dependson='import_df2'}
+# get list og significant genes per batch
+sig_genes <- lapply(dfs, function(x) {
+    idx <- x %>%
+        dplyr::select(contains('padj'))
+    idx <- idx <= 0.05
+    idx <- idx %>% rowSums(na.rm=TRUE)
+    # keep if at least 1 was TRUE
+    idx <- idx > 0
+    sig_gn <- x[idx,'gene']
+    return(sig_gn)
+})
+
+# cluster the significant genes, still per batch
+dfs_cl_sig <- list()
+for (bt in names(dfs)) {
+    dfs_cl_sig[[bt]] <- add_mclust_clusters(dfs[[bt]] %>% filter(gene %in% sig_genes[[bt]]) )
+}
+```
+
+
+
+# All genes, per batch {.tabset}
+
+```{r plot_clust_transcript, results='asis', fig.width=10, fig.height=8}
+dfs_cl_bak <- dfs_cl
+
+for (bt in batches) {
+    cat(paste0('\n\n## ', bt, '\n'))
+    plot_clust_hm(dfs_cl[[bt]], paste0(bt, '_per_batch'))
+    fn <- paste0(bt, '_per_batch.tsv')
+    write.table(dfs_cl[[bt]], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
+    cat(paste0('- [', fn, '](', fn, '): results in TSV'))
+}
+
+```
+
+# Significant genes, per batch {.tabset}
+
+Significant at FDR <= 0.05.
+
+```{r plot_clust_transcript_sig, results='asis', fig.width=10, fig.height=8}
+for (bt in batches) {
+    cat(paste0('\n\n## ', bt, '\n'))
+    plot_clust_hm(dfs_cl_sig[[bt]], paste0(bt, '_per_batch_significant_genes'))
+    fn <- paste0(bt, '_per_batch_significant_genes.tsv')
+    write.table(dfs_cl_sig[[bt]], file=fn, row.names=FALSE, sep='\t', quote=FALSE)
+    cat(paste0('- [', fn, '](', fn, '): results in TSV'))
+}
+
+```
+
+
+
+
+# Session info
+For reproducibility purposes, here is the output of `sessionInfo()` showing the
+versions of all packages used here.
+
+```{r sessioninfo}
+sessionInfo()
+```
