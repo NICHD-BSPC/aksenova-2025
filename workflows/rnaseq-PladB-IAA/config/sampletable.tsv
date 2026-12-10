@@ -1,0 +1,14 @@
+samplename	group	condition	timepoint	layout	orig_filename	orig_filename_R2
+LENG8_Ctrl_1	Ctrl	Ctrl	0h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_Ctrl_1_S12_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_Ctrl_1_S12_R2_001.fastq.gz
+LENG8_IAA_4h_1	IAA_4h	IAA	4h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_IAA_4h_1_S13_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_IAA_4h_1_S13_R2_001.fastq.gz
+LENG8_PB_6h_1	PB_6h	PB	6h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_6h_1_S14_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_6h_1_S14_R2_001.fastq.gz
+LENG8_PB_IAA_6h_1	PB_IAA_6h	PB_IAA	6h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_IAA_6h_1_S15_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_IAA_6h_1_S15_R2_001.fastq.gz
+LENG8_Ctrl_2	Ctrl	Ctrl	0h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_Ctrl_2_S16_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_Ctrl_2_S16_R2_001.fastq.gz
+LENG8_IAA_4h_2	IAA_4h	IAA	4h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_IAA_4h_2_S17_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_IAA_4h_2_S17_R2_001.fastq.gz
+LENG8_PB_6h_2	PB_6h	PB	6h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_6h_2_S18_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_6h_2_S18_R2_001.fastq.gz
+LENG8_PB_IAA_6h_2	PB_IAA_6h	PB_IAA	6h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_IAA_6h_2_S19_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_IAA_6h_2_S19_R2_001.fastq.gz
+LENG8_Ctrl_3	Ctrl	Ctrl	0h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_Ctrl_3_S20_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_Ctrl_3_S20_R2_001.fastq.gz
+LENG8_IAA_4h_3	IAA_4h	IAA	4h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_IAA_4h_3_S21_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_IAA_4h_3_S21_R2_001.fastq.gz
+LENG8_PB_6h_3	PB_6h	PB	6h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_6h_3_S22_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_6h_3_S22_R2_001.fastq.gz
+LENG8_PB_IAA_6h_3	PB_IAA_6h	PB_IAA	6h	PE	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_IAA_6h_3_S23_R1_001.fastq.gz	../../tmp-raw-data/260921_RNAseq/raw_data/fastq260921/LENG8_PB_IAA_6h_3_S23_R2_001.fastq.gz
+
