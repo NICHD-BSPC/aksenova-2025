@@ -1,0 +1,463 @@
+"""
+bulk Iso-Seq workflow using demultiplexed BAM input.
+"""
+
+import csv
+import os
+from pathlib import Path
+import json
+import pandas as pd
+
+if not workflow.overwrite_configfiles:
+    configfile: "config/config.yaml"
+
+
+# -----------------------------
+# Global configuration
+# -----------------------------
+DEMUX_ROOT  = Path(config["demux_root"])
+FLOWCELLS   = list(config.get("flowcells", []))
+OUTDIR      = Path(config.get("outdir", "data"))
+REFDIR      = Path(config.get("references_dir", "references"))
+
+GENOME_FA   = Path(config["genome_fa"])
+ANNOT_GTF   = Path(config["annotation_gtf"])
+FASTA_URL   = config["fasta_url"]
+GTF_URL     = config["gtf_url"]
+
+RUN_ALIGN   = bool(config.get("run_align", False))
+RUN_TALON   = bool(config.get("run_talon", False))
+RUN_REFINE  = bool(config.get("run_refine", RUN_ALIGN))  # refine is required for alignment in this workflow
+
+# Iso-Seq 3 refine requires a primers fasta:
+#   isoseq3 refine <input.bam> <primers.fasta> <output.bam> [options]
+PRIMERS_FA = config.get("primers_fasta", None)
+if RUN_REFINE and not PRIMERS_FA:
+    raise ValueError(
+        "Missing required config key 'primers_fasta'. "
+        "When run_align (or run_refine) is enabled, isoseq3 refine needs a primers FASTA."
+    )
+PRIMERS_FA = Path(PRIMERS_FA) if PRIMERS_FA else None
+
+BUILD_NAME  = "GRCh38"
+
+# minimap2 index for PacBio Iso-Seq RNA-seq preset (splice:hq)
+MINIMAP2_IDX = str(GENOME_FA) + ".splicehq.mmi"
+
+# -----------------------------
+# Parse sample table
+# -----------------------------
+
+SAMPLES_BY_NAME = {}
+with open(config["sampletable"]) as fh:
+    rdr = csv.DictReader(fh, delimiter="\t")
+    columns = set(rdr.fieldnames or [])
+    if "samplename" not in columns:
+        raise ValueError("sampletable.tsv must contain a 'samplename' column")
+
+    for row in rdr:
+        row["merged_bam"] = (row["merged_bam"] or "").strip()
+        if not row["merged_bam"]:
+            raise ValueError(
+                "Missing merged_bam for sample " + repr(row["samplename"])
+            )
+        sample_name = row["samplename"]
+        if sample_name in SAMPLES_BY_NAME:
+            raise ValueError("Duplicate samplename: " + repr(sample_name))
+        SAMPLES_BY_NAME[sample_name] = row
+
+# -----------------------------
+# Helper functions
+# -----------------------------
+def refine_bam_for_sample(sample_name):
+    """Select a merge output or a supplied BAM according to the table schema."""
+    return str(str(DEMUX_ROOT) + '/' + SAMPLES_BY_NAME[sample_name]["merged_bam"])
+
+
+
+# -----------------------------
+# Targets
+# -----------------------------
+MERGED_BAMS     = [refine_bam_for_sample(s) for s in SAMPLES_BY_NAME]
+FLNC_BAMS       = expand(str(OUTDIR / "flnc" / "{s}.flnc.bam"), s=SAMPLES_BY_NAME)
+FLNC_FASTQS_GZ  = expand(str(OUTDIR / "flnc" / "{s}.flnc.fastq.gz"), s=SAMPLES_BY_NAME)
+
+ALIGNED_BAMS    = expand(str(OUTDIR / "aligned" / "{s}.sorted.bam"), s=SAMPLES_BY_NAME)
+LABELED_BAMS    = expand(str(OUTDIR / "aligned" / "{s}_labeled.sam"), s=SAMPLES_BY_NAME)
+
+TALON_DIR   = Path("data/talon")
+TALON_DB    = TALON_DIR / "talon_GRCh38.db"
+TALON_CFG   = TALON_DIR / "samples.csv"
+TALON_QC    = TALON_DIR / "talon_QC.log"
+TALON_GTF   = TALON_DIR / "transcriptome_talon.gtf"
+TALON_ABUND = TALON_DIR / "talon_abundance.tsv"
+
+# -----------------------------
+# Rule: all
+# -----------------------------
+rule all:
+    input:
+        GENOME_FA,
+        ANNOT_GTF,
+        MERGED_BAMS,
+        FLNC_BAMS if RUN_REFINE else [],
+        ALIGNED_BAMS if RUN_ALIGN else [],
+        TALON_ABUND if (RUN_ALIGN and RUN_TALON) else [],
+        TALON_GTF if (RUN_ALIGN and RUN_TALON) else [],
+        str(TALON_GTF) + '.gz' if (RUN_ALIGN and RUN_TALON) else [],
+        'data/plots/all_genes.tsv'
+
+# -----------------------------
+# Reference preparation
+# -----------------------------
+rule download_fasta:
+    """
+    Download reference genome FASTA and index it with samtools.
+    """
+    output:
+        fa = GENOME_FA
+    log:
+        "logs/download_fasta.log"
+    shell:
+        """
+        curl -L {FASTA_URL} | gunzip -c > {output.fa} 2> {log}
+        samtools faidx {output.fa} >> {log} 2>&1
+        """
+
+rule download_gtf:
+    """
+    Download reference annotation GTF.
+    """
+    output:
+        gtf = ANNOT_GTF
+    log:
+        "logs/download_gtf.log"
+    shell:
+        """
+        curl -L {GTF_URL} | gunzip -c > {output.gtf} 2> {log}
+        """
+
+rule minimap2_index:
+    """
+    Build minimap2 index for PacBio Iso-Seq RNA-seq (splice:hq preset).
+    IMPORTANT: minimap2 indexing parameters must match mapping parameters, so
+    we build the index with -x splice:hq as well.
+    """
+    input:
+        fa = GENOME_FA
+    output:
+        idx = MINIMAP2_IDX
+    threads: 8
+    resources:
+        mem_mb=32*1024,
+        runtime=30
+    log:
+        "logs/minimap2_index.log"
+    shell:
+        """
+        minimap2 -x splice:hq -d {output.idx} {input.fa} > {log} 2>&1
+        """
+
+
+# -----------------------------
+# Iso-Seq 3 refine: identify FLNC reads
+# -----------------------------
+rule isoseq_refine:
+    """
+    Identify full-length, nonchimeric (FLNC) cDNA reads using Iso-Seq 3 refine.
+
+    Parameters (per manuscript):
+      --require-polya --min-polya-length 20
+
+    isoseq3 refine syntax:
+      isoseq3 refine <input.bam> <primers.fasta> <output.bam> [options]
+    """
+    input:
+        bam = lambda wc: refine_bam_for_sample(wc.s),
+        primers = lambda wc: str(PRIMERS_FA)
+    output:
+        bam = OUTDIR / "flnc" / "{s}.flnc.bam",
+        json = OUTDIR / "flnc" / "{s}.flnc.filter_summary.report.json"
+    threads: 8
+    resources:
+        mem_mb=32*1024,
+        runtime=60
+    log:
+        "logs/isoseq_refine/{s}.log"
+    shell:
+        """
+        isoseq3 refine \
+            --require-polya --min-polya-length 20 \
+            --num-threads {threads} \
+            {input.bam} {input.primers} {output.bam} \
+            > {log} 2>&1
+        """
+
+
+
+# -----------------------------
+# Convert FLNC BAM -> FASTQ (for minimap2)
+# -----------------------------
+rule bam_to_fastq:
+    """
+    Convert FLNC BAM to FASTQ for minimap2.
+    """
+    input:
+        bam = OUTDIR / "flnc" / "{s}.flnc.bam"
+    output:
+        fq = OUTDIR / "flnc" / "{s}.flnc.fastq.gz"
+    threads: 8
+    resources:
+        mem_mb=32*1024,
+        runtime=30
+    log:
+        "logs/bam_to_fastq/{s}.log"
+    shell:
+        """
+        samtools fastq -@ {threads} {input.bam} 2> {log} | gzip -c > {output.fq}
+        """
+
+# -----------------------------
+# Alignment (TALON-recommended minimap2)
+# -----------------------------
+rule minimap2:
+    """
+    Align FLNC Iso-Seq reads to the reference genome using minimap2,
+    per TALON recommendation.
+
+    Key points:
+    - PacBio Iso-Seq/Kinnex RNA-seq preset: -ax splice:hq -uf
+    - TALON requires MD tags: add --MD
+    - Avoid secondary alignments: --secondary=no
+    - Output sorted BAM for convenience (TALON labeling step converts BAM->SAM internally).
+    """
+    input:
+        fq  = OUTDIR / "flnc" / "{s}.flnc.fastq.gz",
+        idx = MINIMAP2_IDX
+    output:
+        bam = OUTDIR / "aligned" / "{s}.sorted.bam"
+    threads: 8
+    resources:
+        mem_mb=128*1024,
+        runtime=60
+    log:
+        "logs/align_minimap2/{s}.log"
+    shell:
+        """
+        minimap2 -t {threads} -ax splice:hq -uf --MD --secondary=no {input.idx} {input.fq} 2>> {log} \
+          | samtools sort -@ {threads} -o {output.bam} - >> {log} 2>&1
+        samtools index -@ {threads} {output.bam} >> {log} 2>&1
+        """
+
+# -----------------------------
+# TALON transcriptome build
+# -----------------------------
+rule talon_label:
+    """
+    Label aligned reads with internal priming (FRAC_A) tags for TALON.
+    """
+    input:
+        bam = OUTDIR / "aligned" / "{s}.sorted.bam",
+        fa  = GENOME_FA
+    output:
+        sam = OUTDIR / "aligned" / "{s}_labeled.sam",
+        tmp_sam = temp(OUTDIR / "aligned" / "{s}_tmp.sam"),
+        tmp_dir = directory(temp("talon_tmp/{s}"))
+    threads: 8
+    resources:
+        mem_mb=32*1024,
+        runtime=60
+    log:
+        "logs/talon_label/{s}.log"
+    shell:
+        """
+        samtools view -h {input.bam} > {output.tmp_sam} 2>> {log}
+        talon_label_reads \
+            --t {threads} \
+            --f {output.tmp_sam} \
+            --g {input.fa} \
+            --tmpDir {output.tmp_dir} \
+            --o {OUTDIR}/aligned/{wildcards.s} \
+            >> {log} 2>&1
+        """
+
+rule talon_config:
+    """
+    Create TALON sample configuration CSV.
+    """
+    input:
+        tsv = expand(
+            str(OUTDIR / "aligned" / "{s}_labeled.sam"),
+            s=SAMPLES_BY_NAME
+        )
+    output:
+        cfg = TALON_CFG
+    resources:
+        mem_mb=2*1024,
+        runtime=10
+    log:
+        "logs/talon_make_config.log"
+    run:
+        os.makedirs(os.path.dirname(output.cfg), exist_ok=True)
+        with open(output.cfg, "w") as fh:
+            for s in SAMPLES_BY_NAME:
+                fh.write(s + ',' + s +',PacBio,' + str(OUTDIR) + '/aligned/' + s + '_labeled.sam\n')
+        with open(log[0], "w") as lf:
+            lf.write("Wrote TALON samples.csv\n")
+
+rule talon_init:
+    """
+    Initialize the TALON database from the reference annotation.
+    """
+    input:
+        gtf = ANNOT_GTF
+    output:
+        db = TALON_DB
+    params:
+        prefix = TALON_DIR / TALON_DB.stem
+    resources:
+        mem_mb=8*1024,
+        runtime=10
+    log:
+        "logs/talon_init.log"
+    shell:
+        """
+        talon_initialize_database \
+          --f {input.gtf} \
+          --g {BUILD_NAME} \
+          --a {BUILD_NAME} \
+          --o {params.prefix} \
+          > {log} 2>&1
+        """
+
+rule talon_run:
+    """
+    Run TALON to discover transcripts and assign reads.
+    """
+    input:
+        cfg = TALON_CFG,
+        db  = TALON_DB
+    output:
+        # The above talon_db file is whats edited by this rule.
+        # We use the talon qc file specified here to indicate completion.
+        qc = TALON_QC
+    params:
+        prefix = TALON_DIR / "talon"
+    threads: 16
+    resources:
+        mem_mb=528*1024,
+        disk_mb=528*1024,
+        runtime=60*24
+    log:
+        "logs/talon_run.log"
+    shell:
+        """
+        talon \
+        --f {input.cfg} \
+        --db {input.db} \
+        --build {BUILD_NAME} \
+        --o {params.prefix} \
+        --t {threads} \
+        > {log} 2>&1
+        """
+
+rule talon_export_gtf:
+    """
+    Export TALON transcriptome GTF.
+    """
+    input:
+        db   = TALON_DB,
+        done = rules.talon_run.output.qc
+    output:
+        gtf = TALON_GTF
+    params:
+        prefix = TALON_DIR / "transcriptome"
+    resources:
+        mem_mb=64*1024,
+        runtime=60
+    log:
+        "logs/talon_export_gtf.log"
+    shell:
+        """
+        talon_create_GTF \
+          --db {input.db} \
+          --build {BUILD_NAME} \
+          --annot {BUILD_NAME} \
+          --o {params.prefix} \
+          > {log} 2>&1
+        """
+
+rule gz_gtf:
+    """
+    compress to .gz the TALON transcriptome GTF
+    """
+    input:
+        gtf = TALON_GTF
+    output:
+        gtf = str(TALON_GTF) + '.gz'
+    resources:
+        mem_mb=64*1024,
+        runtime=60
+    log:
+        "logs/gz_gtf.log"
+    shell:
+        "gzip -k {input.gtf}"
+
+
+
+rule talon_export_abundance:
+    """
+    Export TALON transcript abundance table.
+    """
+    input:
+        db   = TALON_DB,
+        done = TALON_QC
+    output:
+        abund = TALON_ABUND
+    resources:
+        mem_mb=64*1024,
+        runtime=60
+    log:
+        "logs/talon_export_abundance.log"
+    shell:
+        """
+        talon_abundance \
+          --db {input.db} \
+          --build {BUILD_NAME} \
+          --annot {BUILD_NAME} \
+          --o {TALON_DIR} \
+          > {log} 2>&1
+        mv "data/talon_talon_abundance.tsv" {output}
+        """
+
+
+rule lollipop_plots:
+    """
+    Sum the transcripts sharing a 3'end coordinate;
+    Calculate the percentage each transcript group represent within its gene;
+    Plot the results for requested genes in lollipop plots with x-axis as
+    coordinates along the gene, and y-axis as the 3' transcript group usage (%).
+    Outputs TSV of all genes, PDFs of requested genes
+    """
+    input:
+        abund  = TALON_ABUND,
+        gtf    = TALON_GTF,
+        spt    = config['sampletable'],
+        cfg    = 'config/lollipop_config.yaml',
+        script = '../../scripts/plot_lollipop_panel.py'
+    output:
+        tsv    = 'data/plots/all_genes.tsv'
+    params:
+        outdir = 'data/plots'
+    log:
+        'logs/lollipop_plots.log'
+    #conda:
+    #    "config/env_lollipop.txt"
+    shell:
+        "python {input.script} "
+        "--config {input.cfg} "
+        "--abundance {input.abund} "
+        "--gtf {input.gtf} "
+        "--sampletable {input.spt} "
+        "--outdir {params.outdir}"
+
