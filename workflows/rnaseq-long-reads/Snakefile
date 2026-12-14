@@ -25,19 +25,10 @@ ANNOT_GTF   = Path(config["annotation_gtf"])
 FASTA_URL   = config["fasta_url"]
 GTF_URL     = config["gtf_url"]
 
-RUN_ALIGN   = bool(config.get("run_align", False))
-RUN_TALON   = bool(config.get("run_talon", False))
-RUN_REFINE  = bool(config.get("run_refine", RUN_ALIGN))  # refine is required for alignment in this workflow
-
 # Iso-Seq 3 refine requires a primers fasta:
 #   isoseq3 refine <input.bam> <primers.fasta> <output.bam> [options]
 PRIMERS_FA = config.get("primers_fasta", None)
-if RUN_REFINE and not PRIMERS_FA:
-    raise ValueError(
-        "Missing required config key 'primers_fasta'. "
-        "When run_align (or run_refine) is enabled, isoseq3 refine needs a primers FASTA."
-    )
-PRIMERS_FA = Path(PRIMERS_FA) if PRIMERS_FA else None
+PRIMERS_FA = Path(PRIMERS_FA)
 
 BUILD_NAME  = "GRCh38"
 
@@ -69,7 +60,7 @@ with open(config["sampletable"]) as fh:
 # -----------------------------
 # Helper functions
 # -----------------------------
-def refine_bam_for_sample(sample_name):
+    def refine_bam_for_sample(sample_name):
     """Select a merge output or a supplied BAM according to the table schema."""
     return str(str(DEMUX_ROOT) + '/' + SAMPLES_BY_NAME[sample_name]["merged_bam"])
 
@@ -91,6 +82,7 @@ TALON_CFG   = TALON_DIR / "samples.csv"
 TALON_QC    = TALON_DIR / "talon_QC.log"
 TALON_GTF   = TALON_DIR / "transcriptome_talon.gtf"
 TALON_ABUND = TALON_DIR / "talon_abundance.tsv"
+PLOTS_FN    = 'data/plots/all_genes.tsv'
 
 # -----------------------------
 # Rule: all
@@ -100,12 +92,12 @@ rule all:
         GENOME_FA,
         ANNOT_GTF,
         MERGED_BAMS,
-        FLNC_BAMS if RUN_REFINE else [],
-        ALIGNED_BAMS if RUN_ALIGN else [],
-        TALON_ABUND if (RUN_ALIGN and RUN_TALON) else [],
-        TALON_GTF if (RUN_ALIGN and RUN_TALON) else [],
-        str(TALON_GTF) + '.gz' if (RUN_ALIGN and RUN_TALON) else [],
-        'data/plots/all_genes.tsv'
+        FLNC_BAMS,
+        ALIGNED_BAMS,
+        TALON_ABUND,
+        TALON_GTF,
+        str(TALON_GTF) + '.gz',
+        PLOTS_FN
 
 # -----------------------------
 # Reference preparation
@@ -446,13 +438,11 @@ rule lollipop_plots:
         cfg    = 'config/lollipop_config.yaml',
         script = '../../scripts/plot_lollipop_panel.py'
     output:
-        tsv    = 'data/plots/all_genes.tsv'
+        tsv    = PLOTS_FN
     params:
         outdir = 'data/plots'
     log:
         'logs/lollipop_plots.log'
-    #conda:
-    #    "config/env_lollipop.txt"
     shell:
         "python {input.script} "
         "--config {input.cfg} "
