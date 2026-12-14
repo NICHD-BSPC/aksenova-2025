@@ -1,0 +1,54 @@
+# ============================================================================
+# Differental Transcript Usage (dtu) Analysis configuration file
+# ============================================================================
+
+main:
+
+  # path to sampletable
+  sampletable: "../config/sampletable.tsv"
+  # significance threshold
+  alpha: 0.1
+
+# Configuration specific to differential transcript usage as performed in
+# dtu.Rmd.
+dtu:
+
+  # Here we specifiy columns in our sampletable
+  sampletable:
+    # requiring our sampletable to have a single
+    # column representing factors to test in this analysis.
+    # If there are multiple factors to be tested, such as "genotype" and "age," those columns should be concatenated
+    # and renamed something like "genotype_age" but not "group."
+    factors: "Condition"
+    # Which columns from the sampletable are covariates that are to be regressed out of this analysis?
+    # The same principle described above also applies here. We need to have a single column here that is not "group".
+    covariates: "Genotype"
+    # Which column represents biological replicates?
+    biorep: "Biorep"
+    # Here we concatenate the entries in our 'factors', 'covariates', and 'biorep' columns to make a group column.
+    group: "Group"
+
+  abundance: '../data/talon/talon_abundance.tsv'
+
+  transcriptome_gtf: '../data/talon/transcriptome_talon.gtf'
+
+  # References for the linkedTxome used by fishpond in import_salmon()
+  refs:
+    indexDir: NULL
+    source: "GENCODE"
+    release: "hg38"
+    genome: "hg38"
+    fasta: "../../references/references_data/human/gencode-v28/transcriptome/human_gencode-v28.fasta"
+    gtf: "../../references/references_data/human/gencode-v28/annotation/human_gencode-v28.gtf"
+
+  # Prior to running dtu.Rmd, ensure that dtu is toggled on in workflows/rnaseq/config/config.yaml
+  snakefile_outputs:
+    custom_mappings: "../data/rnaseq_aggregation/mappings.tsv.gz"
+
+
+# Configure parallelization here.
+parallel:
+
+  parallel: TRUE
+  cores: 24
+
