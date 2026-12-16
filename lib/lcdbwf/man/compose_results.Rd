@@ -34,9 +34,11 @@ for format.}
 
 \item{rds_file}{RDS file containing lcdb-wf object. Can be used to incrementally
 add elements to a pre-existing run or 'sanitize' an object from a previous run.
-- Ignored if res_list & dds_list are specified.
-- If rld_list, enrich_list or degpatterns_list are also provided, these will
-be used to replace corresponding elements in the RDS file.}
+\itemize{
+\item Ignored if res_list & dds_list are specified.
+\item If rld_list, enrich_list or degpatterns_list are also provided, these will
+be used to replace corresponding elements in the RDS file.
+}}
 
 \item{workers}{Number of cores to run GeneTonic conversion on}
 }
