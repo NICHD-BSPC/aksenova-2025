@@ -8,8 +8,7 @@ genome_fa: "references/fasta/Gencode_human_primary_assembly_hg38.fasta"
 annotation_gtf: "references/gtf/Gencode_human_primary_assembly_hg38.gtf"
 
 
-# Where are the demultiplexed data?
-demux_root: "../../tmp-raw-data/260906_IsoSeq/analysis/per_sample_bams"
+# Where to store the data
 outdir: "data"
 
 # isoseq reference primer sequence
