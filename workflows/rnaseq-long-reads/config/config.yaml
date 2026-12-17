@@ -1,0 +1,19 @@
+# First column must be "samplename"
+sampletable: "config/sampletable.tsv"
+
+# Mouse GENCODE M38 (GRCm39)
+gtf_url: "ftp://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_28/gencode.v28.primary_assembly.annotation.gtf.gz"
+fasta_url: "ftp://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_28/GRCh38.primary_assembly.genome.fa.gz"
+genome_fa: "references/fasta/Gencode_human_primary_assembly_hg38.fasta"
+annotation_gtf: "references/gtf/Gencode_human_primary_assembly_hg38.gtf"
+
+
+# Where to store the data
+outdir: "data"
+
+# isoseq reference primer sequence
+primers_fasta: "config/IsoSeq_v2_primers_12.fasta"
+
+# Toggle heavy steps
+run_align: true
+run_talon: true

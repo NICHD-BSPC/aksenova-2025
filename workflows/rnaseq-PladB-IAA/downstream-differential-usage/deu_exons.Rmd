@@ -1,0 +1,243 @@
+---
+title: Differential exon usage analysis
+output:
+    html_document:
+        code_folding: hide
+        toc: true
+        toc_float: true
+        toc_depth: 3
+---
+
+```{r global_options, include=FALSE}
+# Sets up global options for rendering RMarkdown into HTML.
+knitr::opts_chunk$set(
+    warning=FALSE,
+  message=FALSE,
+    cache.extra_file_dep_1 = file.info('../data/rnaseq_aggregation/featurecounts_exons.txt')$mtime,
+    cache.extra_file_dep_2 = file.info("../config/sampletable.tsv")$mtime
+)
+```
+
+```{r libraries}
+library(dplyr)
+library(GenomicFeatures)
+library(stringr)
+library(plotly)
+```
+
+```{r configs, cache=TRUE}
+contrasts <- list(
+  'PB_vs_Ctlr' = c('group', 'PB_6h', 'Ctrl'),
+  'IAA_vs_Ctlr' = c('group', 'IAA_4h', 'Ctrl'),
+  'PB_IAA_vs_Ctlr' = c('group', 'PB_IAA_6h', 'Ctrl'),
+  'PB_IAA_vs_PB' = c('group', 'PB_IAA_6h', 'PB_6h')
+  )
+
+config <- list(
+  'kdstrain' = names(contrasts),
+  'gtf_fn' = '../references/annotation.gtf',
+  'dataSource' = "gencodegenomes", # name for source in your gtf
+  'organism' = "Homo sapiens",
+  'featurecounts_fn' = '../data/rnaseq_aggregation/featurecounts_exons.txt',
+  'bam_pattern' = "\\.cutadapt\\.markdups\\.bam",
+  'sampletable_fn' = "../config/sampletable.tsv",
+  'seq_level_style' = 'UCSC', # chrom name pattern, 'chr' prefix for seqnames (chromosomes) == UCSC. Other option is ensembl
+  # library design
+  'singleEnd' = FALSE,
+  'fragments' = TRUE,
+  'ignore.strand' = FALSE,
+# contrast: group column, treatment name, control name
+  'contrast' = contrasts
+)
+```
+
+# Overview
+
+In this analysis, eventual splicing defect is investigated by identifying differential exon usage (DEU).
+
+The exons from the reference annotation
+([Human Gencode v28, GRCh38.p12](ftp://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_28/gencode.v28.primary_assembly.annotation.gtf.gz))
+are flattened, meaning only exon entries are retained, and overlapping exons are split into distinct parts so
+the flattened exon-parts are non-overlapping. 
+Reads are quantified within each flattened exon using
+[featurecounts](https://subread.sourceforge.net/featureCounts.html) with the parameters ``-O`` to count
+reads towards each of the exons they overlap, and ``-f -t sequence_feature`` to quantify at the flattened
+exon level.
+
+Differential exon usage is tested with
+[DEXSeq](https://bioconductor.org/packages/release/bioc/html/DEXSeq.html). By differential exon usage (DEU),
+DEXseq authors mean changes in the relative usage of exons caused by the experimental condition.
+The relative usage of an exon is defined as number of transcripts from the gene that contain this exon divided
+by the number of all transcripts from the gene.
+
+Here, `r config[['kdstrain']]` samples were tested for differential exon usage.
+
+
+
+```{r gtf, cache=TRUE, dependson='configs'}
+# Make txdb from gtf
+if (!file.exists(config[['gtf_fn']])) {
+  stop('You must use the same gtf that was used to create your bam files used below.
+        If you are getting zero counts, check chrom names in the bams and gtf. They must match')
+}
+# filter gtf to ENSEMBL only
+gtf <- rtracklayer::readGFF(config[['gtf_fn']])
+
+txdb <- GenomicFeatures::makeTxDbFromGFF(file = config[['gtf_fn']], 
+  dataSource = config[['dataSource']],
+  organism = config[['organism']])
+
+# Prepare a genomic ranges object with collapsed exons
+flattenedAnnotation <- GenomicFeatures::exonicParts(txdb, linked.to.single.gene.only=TRUE)
+names(flattenedAnnotation) <- sprintf("%s:E%0.3d", flattenedAnnotation$gene_id, flattenedAnnotation$exonic_part)
+flattenedAnnotation$gene_id <- sprintf("%s:E%0.3d", flattenedAnnotation$gene_id, flattenedAnnotation$exonic_part)
+
+# Expect 'chr' prefix for seqnames (chromosomes) == UCSC. Other option is ensembl
+GenomeInfoDb::seqlevelsStyle(flattenedAnnotation) <- config[['seq_level_style']]
+
+# save as gff3 for featurecounts use
+dir.create('rds', showWarnings=FALSE)
+gff_fn <- 'rds/flattenedAnnotation.gff3'
+rtracklayer::export(flattenedAnnotation, gff_fn, format = "GFF3")
+```
+
+# Sampletable {.tabset}
+
+```{r counts, cache=TRUE, dependson=c('gtf', 'configs'), results='asis'}
+# inspired from https://github.com/vivekbhr/Subread_to_DEXSeq/blob/master/load_SubreadOutput.R
+
+# import featurecounts file
+ftcounts <- read.csv(config[['featurecounts_fn']], sep='\t', comment='#', check.names=FALSE)
+rownames(ftcounts) <- ftcounts$Geneid
+tmpnames <- str_split(names(ftcounts), '/')
+tmpnames <- lapply(tmpnames, function(x) {
+   if (length(x) > 1) { return(x[[length(x)]]) } else { return(x) }
+   })
+tmpnames <- str_replace(tmpnames, '.cutadapt.markdups.namesort.bam', '')
+names(ftcounts) <- tmpnames
+
+# check the flattenedAnnotation corresponds to the featurecounts file
+flattenedAnnotation$gene_id <- lapply(flattenedAnnotation$gene_id,
+  function(x) {str_split(x, ':E')[[1]][[1]]}) %>%
+  unlist()
+rowRanges <- flattenedAnnotation[rownames(ftcounts),]
+
+# build colData and counts df specific for each contrast
+colData <- list()
+counts <- list()
+se <- list()
+
+for (ct in names(config[['contrast']])) {
+  colData[[ct]] <- read.table(config[['sampletable_fn']], header = TRUE, sep='\t') %>%
+  # Preprocess sampletable for insertion into se object
+    dplyr::select(-layout, -orig_filename, -orig_filename_R2) %>%
+    dplyr::filter(.data[[ config[['contrast']][[ct]][[1]] ]] %in% config[['contrast']][[ct]][2:3] ) %>%
+    dplyr::mutate(
+      group = factor(group, levels=unique(.data[['group']])),
+      libType = factor("paired-end"),
+      biorep = factor(stringr::str_split_i(samplename, '_', i=-1))
+      )
+  rownames(colData[[ct]]) <- colData[[ct]][['samplename']]
+
+  # make sure the reference in contrast is the reference level
+  colData[[ct]][['group']] <- relevel(colData[[ct]][['group']], ref = config[['contrast']][[ct]][[3]])
+
+  cat(paste0('\n\n## ', ct, '\n\n'))
+  print(knitr::kable(colData[[ct]]))
+
+  # summarizedExperiment needs GRanges of features
+  counts[[ct]] <- ftcounts[, colData[[ct]][['samplename']]] %>%
+    as.matrix()
+
+  # watch out for the sample order, MUST be the same between colData and counts,
+  # or it overwrites the sample names in se counts
+  counts[[ct]] <- counts[[ct]][, rownames(colData[[ct]])]
+
+  se[[ct]] <- SummarizedExperiment::SummarizedExperiment(
+    assays=list(counts=counts[[ct]]),
+    rowRanges=rowRanges,
+    colData=colData[[ct]])
+}
+```
+
+
+```{r dexseqdataset, cache=TRUE, dependson='counts'}
+# Establish the full and reduced designs for the LRT
+# Here, the interaction term condition:exon is used to test for
+# exon mapped read count specific changes across conditions
+formulaFullModel    <-  ~ sample + exon + group:exon
+formulaReducedModel <-  ~ sample + exon
+
+dir.create('rds')
+dxd <- list()
+res_i <- list()
+
+for (ct in names(config[['contrast']])) {
+  # Make DEXSeq Data Set object
+  dxd[[ct]] = DEXSeq::DEXSeqDataSetFromSE(se[[ct]], design = formulaFullModel)
+
+  # Filter dxd
+  dxd[[ct]] <- na.omit(dxd[[ct]])
+  dxd[[ct]] <- dxd[[ct]][!rowSums(SummarizedExperiment::assay(dxd[[ct]])) == 0,]
+
+  # Normalize dataset using size factors
+  dxd[[ct]] <- DEXSeq::estimateSizeFactors(dxd[[ct]])
+
+  # Estimate and plot variability
+  dxd[[ct]] <- DEXSeq::estimateDispersions(dxd[[ct]], formula = formulaFullModel)
+
+  # Test for DEU
+  dxd[[ct]] <- DEXSeq::testForDEU(dxd[[ct]], reducedModel = formulaReducedModel, fullModel = formulaFullModel)
+  dxd[[ct]] <- DEXSeq::estimateExonFoldChanges(dxd[[ct]], fitExpToVar="group")
+
+  res_i[[ct]] <- DEXSeq::DEXSeqResults(dxd[[ct]])
+  rds_fn <- paste0('rds/res_i_featurecounts_', ct, '_exons.rds')
+  saveRDS(res_i[[ct]], file = rds_fn, compress = FALSE)
+}
+```
+
+# Summary {.tabset}
+
+```{r save_tsv, results='asis'}
+# we can use the original GTF to add the SYMBOL
+lookup <- gtf %>%
+  as.data.frame() %>%
+  dplyr::select(gene_id, gene_name) %>%
+  distinct()
+rownames(lookup) <- lookup[['gene_id']]
+
+tsv_list <- list()
+
+for (ct in names(config[['contrast']])) {
+  tsv_list[[ct]] <- merge(as.data.frame(res_i[[ct]]),
+    lookup, by.x='groupID', by.y='gene_id', all.x=TRUE) %>%
+    dplyr::select(-transcripts) %>%
+    mutate(transcript_id = rownames(res_i[[ct]])) %>%
+    dplyr::select(transcript_id, groupID, featureID, gene_name, everything())
+
+  # Make a table of the number of significantly differentially used exons
+  alpha <- 0.1
+  sig_idx <- which(res_i[[ct]]$padj < alpha)
+  exon_sig_table <- list(
+    'total_number_exonic_parts' = length(res_i[[ct]]$featureID),
+    'total_number_genes' = length(unique(res_i[[ct]]$groupID)),
+    'alpha' = alpha,
+    'number_significant_exonic_parts' = length(sig_idx),
+    'number_genes_with_significant_exonic_parts' = length(unique(res_i[[ct]][sig_idx, 'groupID']))
+    ) %>%
+    as.data.frame
+  print(knitr::kable(exon_sig_table))
+}
+```
+
+
+
+# sessionInfo
+
+List of packages used in the analysis included here
+for reproducibility purposes.
+
+```{r collapse=FALSE}
+sessionInfo()
+```
+

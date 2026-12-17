@@ -10,24 +10,36 @@
 env-dexseq
 env-r
 env
+env-isoseq
+env-dtu
 
 # snakemake environments
 workflows/*/.snakemake
 
 # data
-workflows/rnaseq/data
-workflows/rnaseq/references
+workflows/rnaseq*/data
+workflows/rnaseq*/references
+workflows/rnaseq*/talon_tmp
 
 # downstream data
-workflows/rnaseq/downstream-differential-usage/aggregated_results
-workflows/rnaseq/downstream-differential-usage/*.html
-workflows/rnaseq/downstream-differential-usage/annotation
-workflows/rnaseq/downstream-differential-usage/exon
-workflows/rnaseq/downstream-differential-usage/intron
-workflows/rnaseq/downstream-gene-expression/KD
-workflows/rnaseq/downstream-gene-expression/WT
-workflows/rnaseq/downstream-gene-expression/figure
-workflows/rnaseq/downstream-gene-expression/*.html
+workflows/rnaseq*/downstream*/aggregated_results
+workflows/rnaseq*/downstream-differential-usage/annotation
+workflows/rnaseq*/downstream-differential-usage/exon
+workflows/rnaseq*/downstream-differential-usage/intron
+workflows/rnaseq*/downstream-gene-expression/KD
+workflows/rnaseq*/downstream-gene-expression/WT
+workflows/rnaseq*/downstream-gene-expression/figure
+workflows/rnaseq*/downstream-gene-expression/results
+workflows/rnaseq*/references
+workflows/rnaseq*/downstream-differential-usage/DEXSeqReport_aggregation
+workflows/rnaseq*/downstream-differential-usage/rds
+workflows/rnaseq-long-reads/downstream/upset_plots/
+workflows/rnaseq*/downstream*/*.html
+workflows/rnaseq*/downstream*/*.pdf
+workflows/rnaseq*/downstream*/*.png
+workflows/rnaseq*/downstream*/*.tsv
+workflows/rnaseq*/downstream*/*.Rds
+workflows/rnaseq*/downstream/*.xlsx
 
 # log files
 workflows/*/Snakefile_*.log
@@ -38,5 +50,11 @@ workflows/*/slurm-*.out
 */__pycache__
 */*/__pycache__
 workflows/*/AnnotationHubCache
-workflows/*/downstream-*/*_cache
-workflows/*/downstream-*/*_files
+workflows/*/downstream*/*_cache
+workflows/*/downstream*/*_files
+lib/lcdbwf/DESCRIPTION
+lib/lcdbwf/man/compose_results.Rd
+lib/lcdbwf/man/summarize.go.Rd
+lib/lcdbwf/man/summarize.kegg.Rd
+
+

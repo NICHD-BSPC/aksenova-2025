@@ -1,0 +1,28 @@
+# Paths to input files
+abundance: ../data/talon/talon_abundance.tsv
+gtf: ../data/talon/transcriptome_talon.gtf.gz
+# TSV with samplename, Condition, and Biorep columns. Only listed samples are used.
+sampletable: ../config/dtu-sampletable.tsv
+# Directory for all_genes.tsv and the requested <GENE_NAME>_panel.pdf / <GENE_NAME>_panel.tsv files.
+output_pdf: results
+
+# Genes to plot
+gene:
+  - PCF11
+  - PROSC
+  - ZNF174
+  - SIVA1
+  - ZNF789
+  - PSMD3
+  - RPS28
+
+# Whether to group 3'ends. 1 keeps exact ends. Larger values set the maximum span (last minus first)
+# of each end group, in bp. For example, 25 uses the original ranking rule.
+end_group_window_bp: 1
+
+# Only these conditions are plotted, in the order listed.
+condition_colors:
+  DLD_Ctrl: '#9B9B9B'       # grey
+  DLD_IAA_4h: '#000000'     # black
+  LENG8_Ctrl: '#9B9B9B'     # grey
+  LENG8_IAA_4h: '#000000'   # black

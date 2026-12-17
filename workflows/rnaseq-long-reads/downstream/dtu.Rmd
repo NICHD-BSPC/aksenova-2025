@@ -1,0 +1,686 @@
+---
+title: Differential Transcript Usage Analysis
+output:
+    html_document:
+        code_folding: hide
+        toc: true
+        toc_float: true
+        toc_depth: 3
+---
+
+```{r global_options, include=FALSE}
+# using the environment:
+#  `../../../env-dtu/`
+
+# Set up global options for rendering RMarkdown into HTML.
+knitr::opts_chunk$set(
+  warning=FALSE,
+  message=FALSE,
+  cache.lazy = FALSE
+  )
+```
+
+```{r lcdbwf, results='hide'}
+# Load the lcdbwf R package, which is stored locally.
+# This package has many custom functions used throughout this document.
+devtools::document('../../../lib/lcdbwf')
+devtools::load_all('../../../lib/lcdbwf')
+config <- lcdbwf:::load_config('config.yaml')
+source('dtu-functions.R')
+```
+
+```{r libraries}
+# devtools for package(s) not in conda
+if (!requireNamespace("devtools", quietly = TRUE)) {
+  install.packages("devtools")
+}
+if (!requireNamespace("remotes", quietly = TRUE)) {
+  install.packages("remotes")
+}
+if (!requireNamespace("ggtranscript", quietly = TRUE)) {
+  devtools::install_github("dzhang32/ggtranscript")
+}
+library(ggplot2)
+library(plotly)
+library(readr)
+library(tibble)
+library(tximport)
+library(UpSetR)
+library(GenomicFeatures)
+library(DRIMSeq)
+library(DEXSeq)
+library(stageR)
+library(purrr)
+library(dtplyr)
+library(tidyr)
+library(DT)
+library(tximeta)
+library(SummarizedExperiment)
+library(fishpond)
+library(BiocParallel)
+library(IsoformSwitchAnalyzeR)
+library(htmltools)
+library(openxlsx)
+library(data.table)
+library(R.utils)
+library(rhdf5)
+library(dplyr)
+library(Biostrings)
+library(ggtranscript)
+```
+
+```{r global_config}
+# Get global configurations:
+# - FDR alpha level
+alpha <- config$main$alpha
+
+# - Parallelization
+bp_param <- NULL
+if (grepl("SLURM_CPUS_PER_TASK", config$parallel$cores)) {
+  cpus <- as.integer(Sys.getenv(config$parallel$cores))
+} else {
+  cpus <- config$parallel$cores
+}
+bp_param <- MulticoreParam(cpus)
+```
+
+Last run: `r date()`
+
+## Global configurations
+
+ - alpha = `r alpha`
+ - Transcript abundances quantified by TALON
+
+```{r sampletable_drim, cache=TRUE}
+# ------------------------------------------------------------------
+# Read original sample table
+# ------------------------------------------------------------------
+# Group column is the factor that will be
+# used for differential analysis, Biorep are the bioligical replicates
+sampletable <- readr::read_tsv(config$main$sampletable, show_col_types = FALSE)
+
+# ------------------------------------------------------------------
+# set factor column to match drimseq expectations
+# ------------------------------------------------------------------
+rownames(sampletable) <- sampletable$samplename
+drimSamps <- prep_sampletable(
+  sampletable,
+  factors = config$dtu$sampletable$factors,
+  covariates = config$dtu$sampletable$covariates,
+  method='drim')
+```
+
+```{r tximport_drim, dependson='sampletable_drim', cache=TRUE, eval=TRUE}
+# We will use the isoseq talon table instead of salmon quantification files to make the starting counts matrix
+# Manually read in the talon table, later we can add a config option to support talon: TRUE and handle this
+# using a library function
+# The counts matrix we need should look like:
+#> cts %>% head
+#                     WT_M_1   WT_M_2    WT_M_3   WT_F_1    WT_F_2    WT_F_3
+#ENSMUST00000162897 3.214725 0.000000 1.7495623 6.596681 0.8998251 1.0332380
+#ENSMUST00000159265 1.812755 3.503074 3.4521637 0.000000 7.8529612 2.4456312
+#ENSMUST00000070533 3.473388 4.128900 4.9830932 4.843389 4.7333477 6.8409563
+#ENSMUST00000195335 0.000000 1.185055 0.0000000 0.000000 0.6067485 1.1445393
+#ENSMUST00000192336 2.979283 0.000000 0.9408803 0.000000 0.0000000 0.8608755
+#ENSMUST00000194099 0.000000 0.000000 0.9618947 0.000000 0.0000000 2.6274562
+
+
+talon <- readr::read_tsv(config$dtu$abundance) %>%
+  dplyr::filter(
+    !is.na(annot_gene_id),
+    !is.na(annot_transcript_id),
+    annot_gene_id != "",
+    annot_transcript_id != "",
+  ) %>%
+  dplyr::select(geneid = annot_gene_id,
+                txid   = annot_transcript_id,
+                symbol = annot_gene_name,
+                matches(paste0(sampletable[['samplename']], collapse='|'))
+                )
+
+# Generate counts matrix from filtered talon table
+# cts is filtered to remove features with 0 counts across all samples
+# cts_raw has not been filtered (TALON already removed zero sum rows)
+cts_raw <- talon %>%
+  dplyr::select(-geneid, -symbol) %>%
+  tibble::column_to_rownames("txid")
+
+cts <- cts_raw[rowSums(cts_raw) > 0,]
+```
+
+```{r tx2gene, cache=TRUE}
+# Import Snakefile generated isoform to gene mapping file from rule custom_mappings
+# use the talon GTF to create our mapping dfs. This will ensure our cts matrix has
+# all the same features as our GTF
+# Final outputs should look like:
+#> head(txdf)
+#       transcript_id            gene_id      symbol             TXNAME
+#1 ENSMUST00000193812 ENSMUSG00000102693 RP23-271O17 ENSMUST00000193812
+#2 ENSMUST00000082908 ENSMUSG00000064842     Gm26206 ENSMUST00000082908
+#              GENEID
+#1 ENSMUSG00000102693
+#2 ENSMUSG00000064842
+#
+#> head(mapping_df)
+#       transcript_id            gene_id      symbol         feature_id
+#1 ENSMUST00000193812 ENSMUSG00000102693 RP23-271O17 ENSMUST00000193812
+#2 ENSMUST00000082908 ENSMUSG00000064842     Gm26206 ENSMUST00000082908
+# Create txdf from TALON DF above since it was already made from talon GTF and 
+# has been filtered to contain the same features as the cts matrix
+txdf <- talon %>%
+  dplyr::select(transcript_id = txid,
+                gene_id = geneid,
+                symbol = symbol,
+                TXNAME = txid,
+                GENEID = geneid)
+```
+
+```{r make_lists}
+# Prepare lists for dataset and results objects storage
+dds_list <- list(drim=NULL, dex=NULL)
+res_list <- dds_list
+```
+
+```{r drimseq_init, dependson=c('sampletable_drim', 'tx2gene', 'tximport_drim'), cache=TRUE}
+# Ensure txdf and cts are aligned
+counts <- drimseq_preflight(cts, txdf)
+
+# Use unfiltered and unsubset counts and sample data to make an inital DRIMSeq dataset object,
+# dmds_init, that will be used for plotting
+dmds_init <- make_dmds(design_data=list(
+  sampletable = as.data.frame(drimSamps),
+  counts = counts,
+  design = ~ 1,
+  subset_counts = FALSE,
+  apply_filters = FALSE
+  ),
+  bp_param = bp_param
+)
+```
+
+```{r drimseq_datasets, dependson=c('drimseq_init'), cache=TRUE}
+
+# ---------------- DRIMSeq Dataset Objects ------------------ #
+# Configure parameters for each contrast's DRIMseq dataset object
+drimSamps_DLD <- drimSamps %>%
+  dplyr::filter(Genotype == "DLD") %>%
+  dplyr::mutate(Group = droplevels(factor(Condition)))
+
+drimSamps_LENG8 <- drimSamps %>%
+  dplyr::filter(Genotype == "LENG8") %>%
+  dplyr::mutate(Group = droplevels(factor(Condition)))
+
+drim_params <- list(
+  DLD_IAA_vs_Ctrl=list(
+    sampletable=drimSamps_DLD %>% filter(Condition %in% c('DLD_Ctrl', 'DLD_IAA_4h')) %>% as.data.frame(),
+    counts=counts,
+    design=~Group,
+    subset_counts=TRUE
+  ) ,
+  LENG8_IAA_vs_Ctrl=list(
+    sampletable=drimSamps_LENG8 %>% filter(Condition %in% c('LENG8_Ctrl', 'LENG8_IAA_4h')) %>% as.data.frame(),
+    counts=counts,
+    design=~Group,
+    subset_counts=TRUE
+  ),
+  LENG8_PB_vs_Ctrl=list(
+    sampletable=drimSamps_LENG8 %>% filter(Condition %in% c('LENG8_Ctrl', 'LENG8_PB_6h')) %>% as.data.frame(),
+    counts=counts,
+    design=~Group,
+    subset_counts=TRUE
+  ),
+  LENG8_IAA_vs_PB=list(
+    sampletable=drimSamps_LENG8 %>% filter(Condition %in% c('LENG8_IAA_4h', 'LENG8_PB_6h')) %>% as.data.frame(),
+    counts=counts,
+    design=~Group,
+    subset_counts=TRUE
+  )
+)
+
+# Make a dmDSData object for each contrast
+dmds_contrasts <- lapply(drim_params, function(x) {make_dmds(design_data=x, bp_param=bp_param)})
+
+# Store dmds_init alongside the contrast-specific objects
+dds_list$drim <- c(list(dmds_init = dmds_init), dmds_contrasts)
+# ----------------------------------------------------------- #
+```
+
+```{r drim_results_01, dependson='drimseq_datasets', cache=TRUE}
+# Contrast 1: DLD_IAA_vs_Ctrl
+dmds <- dds_list$drim$DLD_IAA_vs_Ctrl
+design <- drim_params$DLD_IAA_vs_Ctrl$design
+# coefs are not working
+control <- dds_coefs(dmds, design, Group=='DLD_Ctrl')
+treatment <- dds_coefs(dmds, design, Group=='DLD_IAA_4h')
+contrast <- treatment - control
+contr_01_drim_DLD_IAA_vs_Ctrl <- make_drim_results(dmds_name='DLD_IAA_vs_Ctrl',
+                                                 label='DLD_IAA_vs_Ctrl',
+                                                 contrast=contrast,
+                                                 bp_param=bp_param)
+```
+
+```{r drim_results_02, dependson='drimseq_datasets', cache=TRUE}
+# Contrast 2: LENG8_IAA_vs_Ctrl
+dmds <- dds_list$drim$LENG8_IAA_vs_Ctrl
+design <- drim_params$LENG8_IAA_vs_Ctrl$design
+control <- dds_coefs(dmds, design, Group=='LENG8_Ctrl')
+treatment <- dds_coefs(dmds, design, Group=='LENG8_IAA_4h')
+contrast <- treatment - control
+contr_02_drim_LENG8_IAA_vs_Ctrl <- make_drim_results(dmds_name='LENG8_IAA_vs_Ctrl',
+                                                 label='LENG8_IAA_vs_Ctrl',
+                                                 contrast=contrast,
+                                                 bp_param=bp_param)
+```
+
+```{r drim_results_03, dependson='drimseq_datasets', cache=TRUE}
+# Contrast 3: LENG8_PB_vs_Ctrl
+dmds <- dds_list$drim$LENG8_PB_vs_Ctrl
+design <- drim_params$LENG8_PB_vs_Ctrl$design
+control <- dds_coefs(dmds, design, Group=='LENG8_Ctrl')
+treatment <- dds_coefs(dmds, design, Group=='LENG8_PB_6h')
+contrast <- treatment - control
+contr_03_drim_LENG8_PB_vs_Ctrl <- make_drim_results(dmds_name='LENG8_PB_vs_Ctrl',
+                                                  label='LENG8_PB_vs_Ctrl',
+                                                  contrast=contrast,
+                                                  bp_param=bp_param)
+```
+
+```{r drim_results_04, dependson='drimseq_datasets', cache=TRUE}
+# Contrast 4: LENG8_IAA_vs_PB
+dmds <- dds_list$drim$LENG8_IAA_vs_PB
+design <- drim_params$LENG8_IAA_vs_PB$design
+control <- dds_coefs(dmds, design, Group=='LENG8_PB_6h')
+treatment <- dds_coefs(dmds, design, Group=='LENG8_IAA_4h')
+contrast <- treatment - control
+contr_04_drim_LENG8_IAA_vs_PB <- make_drim_results(dmds_name='LENG8_IAA_vs_PB',
+                                                  label='LENG8_IAA_vs_PB',
+                                                  contrast=contrast,
+                                                  bp_param=bp_param)
+```
+
+
+
+```{r assemble_drim_variables, dependson=knitr::all_labels()[grepl("^drim_results_", knitr::all_labels())], cache=TRUE}
+res_list$drim <- lcdbwf:::collect_objects(pattern = "^contr_[^_]+_(drim)_")
+```
+
+```{r dexseq_datasets, dependson=c('sampletable_drim', 'tx2gene', 'tximport_drim', 'drimseq_datasets'), cache=TRUE}
+# gtf needed to add the genomicRanges to the DEXSeq object, to later plot the exons
+library(GenomicRanges)
+library(rtracklayer)
+gr <- import(config$dtu$transcriptome_gtf)
+exon_rows <- gr[gr$type == "transcript"]
+exon_rows$type <- "exon"
+
+# ----------------- DEXSeq Dataset Objects ------------------ #
+# Configure parameters for each contrasts' DEXSeq dataset object
+# NOTE: There must be a matching DRIMSeq dataset (dmds) for each of the contrasts below.
+# The allows DEXSeq to use DRIMSeq filtered transcript count and matching sample data to
+# test transcript level count data for differential usage.
+# The full design formula should be entered below as: ~ sample + exon + [factor]:exon.
+# By testing the effect of removing the factor containing interaction term, DEXSeq uses DESeq2 machinery
+# to find changes in exon level LFCs that the factor is reponsible for.
+#
+# Since we are testing sex-specific contrasts using ~ Group (where Group = Genotype within each Sex subset),
+# DEXSeq designs below use Group:exon, and reduced models drop Group:exon.
+dex_params <- list(
+  DLD_IAA_vs_Ctrl=list(
+    matching_dmds = 'DLD_IAA_vs_Ctrl',
+    design = ~ sample + exon + Group:exon
+  ),
+  LENG8_IAA_vs_Ctrl=list(
+    matching_dmds = 'LENG8_IAA_vs_Ctrl',
+    design = ~ sample + exon + Group:exon
+  ),
+  LENG8_PB_vs_Ctrl=list(
+    matching_dmds = 'LENG8_PB_vs_Ctrl',
+    design = ~ sample + exon + Group:exon
+  ),
+  LENG8_IAA_vs_PB=list(
+    matching_dmds = 'LENG8_IAA_vs_PB',
+    design = ~ sample + exon + Group:exon
+  )
+)
+# Make a dxds object for each contrast
+dds_list$dex <- map(dex_params, make_dxds, bp_param)
+```
+
+```{r dexseq_results_01, dependson='dexseq_datasets', cache=TRUE}
+# Contrast 1: DLD_IAA_vs_Ctrl
+contr_01_dex_DLD_IAA_vs_Ctrl <- make_dex_results(dxds_name='DLD_IAA_vs_Ctrl',
+                                               label='DLD_IAA_vs_Ctrl',
+                                               reducedModel = ~ sample + exon,
+                                               bp_param=bp_param)
+```
+
+```{r dexseq_results_02, dependson='dexseq_datasets', cache=TRUE}
+# Contrast 2: LENG8_IAA_vs_Ctrl
+contr_02_dex_LENG8_IAA_vs_Ctrl <- make_dex_results(dxds_name='LENG8_IAA_vs_Ctrl',
+                                               label='LENG8_IAA_vs_Ctrl',
+                                               reducedModel = ~ sample + exon,
+                                               bp_param=bp_param)
+```
+
+```{r dexseq_results_03, dependson='dexseq_datasets', cache=TRUE}
+# Contrast 3: LENG8_PB_vs_Ctrl
+contr_03_dex_LENG8_PB_vs_Ctrl <- make_dex_results(dxds_name='LENG8_PB_vs_Ctrl',
+                                                label='LENG8_PB_vs_Ctrl',
+                                                reducedModel = ~ sample + exon,
+                                                bp_param=bp_param)
+```
+
+```{r dexseq_results_04, dependson='dexseq_datasets', cache=TRUE}
+# Contrast 4: LENG8_IAA_vs_PB
+contr_04_dex_LENG8_IAA_vs_PB <- make_dex_results(dxds_name='LENG8_IAA_vs_PB',
+                                                 label='LENG8_IAA_vs_PB',
+                                                 reducedModel = ~ sample + exon,
+                                                 bp_param=bp_param)
+```
+
+```{r assemble_dex_variables, dependson=knitr::all_labels()[grepl("^dexseq_results_", knitr::all_labels())], cache=TRUE}
+res_list$dex <- lcdbwf:::collect_objects(pattern = "^contr_[^_]+_(dex)_")
+```
+
+
+```{r attach_extra_impute, cache=TRUE, eval=TRUE, dependson='assemble_dex_variables'}
+txdf <- talon %>%
+  dplyr::select(transcript_id = txid,
+                gene_id = geneid,
+                symbol = symbol,
+                TXNAME = txid,
+                GENEID = geneid,
+                feature_id = txid)
+
+for (label in names(res_list$drim)) {
+  for (method in c('drim', 'dex')) {
+    res_list[[method]][[label]] <- attach_symbol_dmtest(res_list, method, label, txdf)
+  }
+}
+
+# Save RDS
+saveRDS(res_list, file='res_list.Rds', compress=FALSE)
+```
+
+
+## Upset plots {.tabset}
+
+Here we compare the genes and transcripts that show differential transcript usage in the results of the
+following methods:
+
+- DRIMSeq
+- DEXSeq
+
+and the following contrasts:
+
+```{r, results='asis'}
+for (nm in names(drim_params)) {
+  cat(paste0('\n\n- ', nm, '\n\n'))
+}
+```
+
+
+
+DEXSeq estimates variance for transcripts whereas DRIMSeq estimates variance at the
+gene level only. This is thought to give DEXSeq the ability to be more sensitive at
+capturing results at both the gene and transcript levels. 
+
+
+```{r upset, dependson=c('assemble_drim_variables', 'assemble_dex_variables'), results='asis', eval=TRUE, cache=FALSE}
+print_upset(res_list)
+
+# How many top genes show > 0.1 diff in proportions? build_results_tabs currently determines
+# this. That code should be moved upstream of here so plot_n_genes can be returned and
+# referenced in the text below as well as in the plot generating code.
+plot_n_genes <- 20
+```
+
+# Results {.tabset}
+
+**Algorithms:**
+
+Two algorithms were applied to contrasts: DRIMSeq and DEXSeq; they both output gene and transcript level P-values. 
+We indicate both results as a way to report the most robust genes; either approach is valid for publication.
+The tab `drim_n_dex` shows the intersection of genes that were found significant with both approaches. In this tab,
+we only report genes and their gene-level p-values, since individual transcripts results may differ. We mostly
+wanted to highlight the strongest gene candidates.
+
+
+Note that only transcripts with sufficient read counts can be tested for differential usage. The thresholds used
+to filter the reads before testing were:
+
+- minimum reads = 10
+- mininum transcript proportion = 0.1
+
+**Interactive proportion tables:**
+
+The interactive tables below list the significant genes, defined by an adjusted P-value less than `r alpha`.
+It includes all associated transcripts detected in those samples, and their adjusted P-values, sorted by the
+descending difference in expressed proportions. The `transcript prop diff` column shows the extent of
+differential transcript usage, with values calculated as the absolute difference between proportions.
+
+Some genes were signficant at the gene-level, but have no values
+in the transcript proportions: this can happen when their counts were enough to be tested and be significant
+once aggregated to genes, but individual transcripts did not pass the testing threshold and thus were not
+included in the transcript matrix.
+
+**Excel proportion tables:**
+
+All results can be accessed via Excel files linked above the plots and again at the bottom of this html repoty.
+They contain the significant genes, as well as the tested ones but non-significant. 
+
+The tables' columns are as follow:
+
+- `gene_id`
+- `symbol`
+- `gene_adj_pvalue`: DRIM or DEX gene-level adjusted p-value
+- `mean_expression`: mean gene expression accross transcripts and samples
+- `gene_precision`: precision is inverse proportional to dispersion, i.e., the variability of transcript
+  ratios between samples (replicates) within conditions
+- `transcript_id`
+- `transcript_prop_diff`: absolute value of difference in transcript proportion between conditions
+- `transcript_{samplename}`: transcript proportion, per sample
+- `tx_adj_pvalue`: DRIM or DEX transcript-level adjusted p-value
+
+**Plots:**
+
+The top `r plot_n_genes` genes, roughly based on 'transcript prop diff' greater than 0.1, were selected for
+visualization in ribbon and bar plots. Ribbon plots illustrate differences in transcript usage across sample
+groups, and barplots show expression within individual samples but make it harder to compare between groups.
+
+
+The ribbon plots and bar plots include all transcripts that passed the threshols, and thus where tested.
+
+Below those plots are gene structure graphs made from the TALON annotation GTF. This GTF contains the known and
+novel transcripts found in any samples with at least 1 read for information purpose, but the transcripts that
+passed the thresholds of minimum 10 reads and 0.1 in proportion, and thus were tested by DRIM and DEXSeq,
+are indicated in red. The first graph only shows the transcripts that passed the thresholds, the second graphs
+shows all detected transcripts.
+
+
+```{r results_plots, results='asis', dependson=c('upset', 'assemble_drim_variables', 'assemble_dex_variables'), eval=TRUE, cache=FALSE}
+
+
+# NOTE: cache = FALSE so datatable doesnt vanish after knit from cache
+# Define the samples to be used for top n gene ranking in each contrast.
+# The absolute maximum difference in average tx proportions between groups 1 and 2
+# will be used to rank significant genes
+sample_groups <- list(
+  DLD_IAA_vs_Ctrl=list(
+    group1 = c('DLD_Ctrl_1', 'DLD_Ctrl_2', 'DLD_Ctrl_3'),
+    group2 = c('DLD_IAA_4h_1', 'DLD_IAA_4h_2', 'DLD_IAA_4h_3')
+  ),
+  LENG8_IAA_vs_Ctrl=list(
+    group1 = c('LENG8_Ctrl_1', 'LENG8_Ctrl_2', 'LENG8_Ctrl_3'),
+    group2 = c('LENG8_IAA_4h_1', 'LENG8_IAA_4h_2', 'LENG8_IAA_4h_3')
+  ),
+  LENG8_PB_vs_Ctrl=list(
+    group1 = c('LENG8_Ctrl_1', 'LENG8_Ctrl_2', 'LENG8_Ctrl_3'),
+    group2 = c('LENG8_PB_6h_1', 'LENG8_PB_6h_2', 'LENG8_PB_6h_3')
+  ),
+  LENG8_IAA_vs_PB=list(
+    group1 = c('LENG8_PB_6h_1', 'LENG8_PB_6h_2', 'LENG8_PB_6h_3'),
+    group2 = c('LENG8_IAA_4h_1', 'LENG8_IAA_4h_2', 'LENG8_IAA_4h_3')
+  )
+)
+
+# These conditions are for using in switchPlotTranscript()
+# Get conditions for each contrast via switch_list[[label]]$conditions
+# By default, a condition will be listed for every possible combination
+# of factors listed in the designMatrix (sampletable) argument of importRData()
+# These can be problematic when they appear in the reverse order in the
+# switch list object
+condition_list <- list(
+  DLD_IAA_vs_Ctrl=list(
+    condition1 = 'DLD_IAA_4h',
+    condition2 = 'DLD_Ctrl'
+  ),
+  LENG8_IAA_vs_Ctrl=list(
+    condition1 = 'LENG8_IAA_4h',
+    condition2 = 'LENG8_Ctrl'
+  ),
+  LENG8_PB_vs_Ctrl=list(
+    condition1 = 'LENG8_PB_6h',
+    condition2 = 'LENG8_Ctrl'
+  ),
+  LENG8_IAA_vs_PB=list(
+    condition1 = 'LENG8_IAA_4h',
+    condition2 = 'LENG8_PB_6h'
+  )
+)
+
+# Get intersection of drimseq and dexseq from which to report top genes
+res_list$drim_n_dex <- intersect_res(res_list)
+
+sig_gene_df_list <- build_results_tabs(res_list, sample_groups, 'Group', alpha, plot_n_genes=plot_n_genes) 
+```
+
+
+# Genes of interest
+
+```{r requested_genes, results='asis'}
+requested_genes <- c("ENSG00000198556.13", "ENSG00000071243.15", "ENSG00000147471.11",
+          "ENSG00000165494.11", "ENSG00000184990.12", "ENSG00000285329.1",
+          "ENSG00000103343.12", "ENSG00000108344.14", "ENSG00000108848.15",
+          "ENSG00000233927.4" )
+
+plot_requested_genes <- function(res_list, sample_groups,
+                               group_variable, alpha, requested_genes
+                               ) {
+
+for (method in c("drim", "dex")) {
+    mdcat("## ", method, " {.tabset}")
+
+    for (label in names(res_list[[method]])) {
+      mdcat("### ", label, " {.tabset}")
+
+      dmtest <- res_list[[method]][[label]]$dmtest
+      res <- res_list[[method]][[label]]$res
+      proportions <- res_list[[method]][[label]]$dmtest@fit_full
+
+      for (geneid in requested_genes) {
+
+          gene_info <- res[res$gene_id == geneid, ]
+          symbol <- gene_info$symbol
+
+          mdcat("#### ", symbol)
+
+          tryCatch(
+          {
+            mdcat("##### Ribbon plot")
+            p <- ribbonplot(dmtest, geneid, group_variable, symbol)
+            p <- p + ggplot2::labs(title = symbol)
+            print(p)
+
+            mdcat("##### Bar plot")
+            p <- plotProportions(dmtest, geneid, group_variable, "barplot")
+            p <- p + ggplot2::labs(title = symbol)
+            print(p)
+          },
+          error = function(e) {
+            message("Caught an error: ", conditionMessage(e))
+            mdcat("Not enough counts to test, gene not plotted\n")
+            return(NA)
+          }
+        )
+
+          mdcat("##### Gene structure")
+          # plot the transcripts using the talon GTF, but column called gene_id so need to change the variable name
+          # color the significant transcripts
+          sig_transcripts <- rownames(proportions[[geneid]])
+
+          exons <- as.data.frame(gr) %>%
+            filter(gene_id == geneid) %>%
+            filter(type == 'exon') %>%
+            mutate(
+              tx_group = ifelse(transcript_id %in% sig_transcripts, "Tested", "Under testing threshold")
+            )
+
+        if (length(sig_transcripts) > 0) {
+          p <- ggplot(exons %>% filter(tx_group == 'Tested'),
+              aes(xstart = start, xend = end, y = transcript_id, fill=tx_group)) +
+            geom_range(height = 0.75) +
+            geom_intron(data = to_intron(exons %>% filter(tx_group == 'Tested'), "transcript_id"),
+              aes(strand = strand), 
+              arrow = grid::arrow(ends = "last", length = grid::unit(0.04, "inches") # Default is 0.1 inches
+            )) +
+            scale_fill_manual(values = c("Tested" = "#E64B35", "Under testing threshold" = "grey75"), name = "Diff. usage") +
+            theme_classic() +
+            labs(x = "Genomic Position", y = "Transcript")
+          print(p)
+        }
+
+          p <- ggplot(exons, aes(xstart = start, xend = end, y = transcript_id, fill=tx_group)) +
+            geom_range(height = 0.75) +
+            geom_intron(data = to_intron(exons, "transcript_id"), aes(strand = strand), 
+              arrow = grid::arrow(ends = "last", length = grid::unit(0.04, "inches") # Default is 0.1 inches
+            )) +
+            scale_fill_manual(values = c("Tested" = "#E64B35", "Under testing threshold" = "grey75"), name = "Diff. usage") +
+            theme_classic() +
+            labs(x = "Genomic Position", y = "Transcript")
+          print(p)
+     }
+    }
+  }
+}
+
+plot_requested_genes(res_list, sample_groups, group_variable='Group', alpha, requested_genes=requested_genes)
+```
+
+
+
+```{r export}
+export_eval <- TRUE
+export_cache <- TRUE
+```
+
+# Exported Excel
+
+Here we have exported the results datatables from above in Excel file format.
+Each file contains a different method's results and each worksheet contains
+the results from a different contrast. Those are the same files linked above the interactive tables,
+given here for convenience.
+
+
+```{r excel, results='asis', dependson=c('assemble_drim_variables', 'assemble_dex_variables'), eval=TRUE, cache=FALSE}
+exportExcel(sig_gene_df_list)
+
+# also save the dex results as tsv for GEO
+for (method in c('dex')) {
+    for (label in names(sig_gene_df_list[[method]])) {
+      sig_gene_df <- sig_gene_df_list[[method]][[label]]
+      filename <- paste0(method, "_dtu_",label, ".tsv")
+      write.table(sig_gene_df, file = filename, sep = "\t", row.names = FALSE, quote = FALSE)
+      mdcat('- [', filename, ']', '(', filename, ')')
+    }
+  }
+```
+
+
+
+# Session info
+For reproducibility purposes, here is the output of `sessionInfo()` showing the
+versions of all packages used here.
+
+```{r sessioninfo, eval=TRUE}
+sessionInfo()
+```
