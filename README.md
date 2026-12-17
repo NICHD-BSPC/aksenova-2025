@@ -55,6 +55,16 @@ The config.yaml files specifie parameters such as the genome reference to downlo
 See [lcdb-wf configuration](https://lcdb.github.io/lcdb-wf/config.html)
 for details.
 
+## Input data format
+
+Short read bulk RNAseq samples should be provided as raw, demultiplexed fastq.gz files.
+
+Isoseq long read RNAseq samples should be provided as demultiplexed, per sample CSS .BAM files.
+
+Workflows can either use local input files by providing the full local file path to the
+column(s) ``orig_filename`` (``orig_filename_R2``) in case of short run bulk RNAseq,
+``merged_bam`` column in case of long read RNAseq, or the SRR ID number in the column ``Run``.
+
 
 # TREX2 subunits Knock-Down analysis
 
