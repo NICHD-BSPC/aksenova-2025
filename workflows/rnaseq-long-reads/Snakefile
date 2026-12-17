@@ -15,7 +15,6 @@ if not workflow.overwrite_configfiles:
 # -----------------------------
 # Global configuration
 # -----------------------------
-DEMUX_ROOT  = Path(config["demux_root"])
 FLOWCELLS   = list(config.get("flowcells", []))
 OUTDIR      = Path(config.get("outdir", "data"))
 REFDIR      = Path(config.get("references_dir", "references"))
@@ -38,15 +37,35 @@ MINIMAP2_IDX = str(GENOME_FA) + ".splicehq.mmi"
 # -----------------------------
 # Parse sample table
 # -----------------------------
+#sampletable = pd.read_csv(config['sampletable'], sep='\t')
 
 SAMPLES_BY_NAME = {}
+BAM_ORIG = None
+
 with open(config["sampletable"]) as fh:
     rdr = csv.DictReader(fh, delimiter="\t")
     columns = set(rdr.fieldnames or [])
+
+    # toggle for .bam from SRA or local file
+    if "Run" in columns and "merged_bam" in columns:
+        # need to have either the .bam locally or download from SRA
+        raise ValueError("sampletable.tsv must contain either 'merged_bam' or 'Run' column (but not both)")
+    elif "Run" in columns:
+        BAM_ORIG = 'SRA'
+    elif "merged_bam" in columns:
+        BAM_ORIG = 'local'
+    else:
+        raise ValueError("sampletable.tsv must contain either 'merged_bam' or 'Run' column (but not both)")
+
     if "samplename" not in columns:
         raise ValueError("sampletable.tsv must contain a 'samplename' column")
 
+    # if .bam from SRA, build the path that would be after download. Otherwise, keep provided local path
     for row in rdr:
+        if BAM_ORIG == 'SRA':
+            row['merged_bam'] = "original_data/sra_samples/" + row['samplename'] + "/" + \
+                row['samplename'] + ".bam"
+
         row["merged_bam"] = (row["merged_bam"] or "").strip()
         if not row["merged_bam"]:
             raise ValueError(
@@ -60,10 +79,9 @@ with open(config["sampletable"]) as fh:
 # -----------------------------
 # Helper functions
 # -----------------------------
-    def refine_bam_for_sample(sample_name):
+def refine_bam_for_sample(sample_name):
     """Select a merge output or a supplied BAM according to the table schema."""
-    return str(str(DEMUX_ROOT) + '/' + SAMPLES_BY_NAME[sample_name]["merged_bam"])
-
+    return str(SAMPLES_BY_NAME[sample_name]["merged_bam"])
 
 
 # -----------------------------
@@ -150,6 +168,35 @@ rule minimap2_index:
         minimap2 -x splice:hq -d {output.idx} {input.fa} > {log} 2>&1
         """
 
+# -----------------------------
+# download data from SRA if needed
+# -----------------------------
+
+# SRA fastq-dump downloads the fastq made by SRA. Here we need the raw bam file that has been
+# uploaded. .sra archive preserves the original PacBio @RG and @PG header lines inside its metadata
+# that is required for isoseq3 refine, can extract it directly into a valid PacBio BAM using sam-dump
+# without needing to manually reconstruct the @RG header.
+#
+# sam-dump -u --cigar-long SRR36734335 | samtools view -b -o SRR36734335.bam
+
+# might neee this:
+# fasterq-dump ./SRR36734335 + samtools import -R "@RG\tID:rg1\tPL:PACBIO\tDS:READTYPE=CCS\tSM:Control_03662" SRR36734335.fastq -o SRR36734335.bam
+#
+if BAM_ORIG == 'SRA':
+    rule sam_dump:
+        output:
+            fastq=expand("original_data/sra_samples/{sample}/{sample}.bam"),
+        log:
+            "original_data/sra_samples/{sample}/{sample}.bam.log",
+        resources:
+            mem="1g",
+            disk="1g",
+            runtime="2h",
+        run:
+            srr = SAMPLES_BY_NAME[wildcards.sample]["Run"]
+            shell(
+                "sam-dump -u --cigar-long {srr} 2> {log} | samtools view -b -o {output[0]}"
+            )
 
 # -----------------------------
 # Iso-Seq 3 refine: identify FLNC reads
